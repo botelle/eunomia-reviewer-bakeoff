@@ -219,3 +219,58 @@ starts a fix round: a fix round starts only from an owner instruction.
 Structured fields (the sha, the findings digest, the prompt sha256) are written to
 the run log verbatim, checked for shape rather than redacted. Only the triager's
 free-text stdout passes through `redact_transcript`.
+
+## What happens to the lane
+
+*Plan `plans/0176-a-triaged-lane-is-closed-or-kept.md`.* After the comment above
+is decided (whether or not it posts), every lane PR named in the findings
+document gets one disposition, judged only by the non-pass tests `findings.json`
+records for it, each matched to a verified, classified item in THIS run's
+document:
+
+| the lane's non-pass tests | disposition |
+|---|---|
+| none: every test passed | nothing |
+| every one verified `test-harness-gap` | **close** the lane PR |
+| any verified `implementation-defect` or `spec-or-contract-defect` | **keep** it open; one issue per plan |
+| otherwise, any verified `skip-needs-contract` | **keep** it open; one lane comment naming the contract it needs |
+| otherwise (`undetermined`, unverified, untriaged, or the triager itself failed) | **keep** it open; page once |
+
+A non-pass the triager never answered (it is in the verified document's
+`untriaged`) or whose item failed verification counts as `undetermined` for this
+table, whatever class it was claimed under — a lane is closed only when EVERY
+one of its non-pass tests is a verified `test-harness-gap`.
+
+Before acting, the rule re-reads the lane PR: it acts only when the PR is open
+and its current head still equals the `head_sha` findings.json recorded for it.
+A moved head, or one that is already closed, is skipped and logged — never
+re-closed, never re-commented.
+
+**Closing.** The comment posted on the lane PR — before the close, never after —
+names the triage comment, the implementation sha, the lane head, and each
+failing test's class and rationale, and carries
+`<!-- eunomia:lane-closed plan=<plan> head=<lane head sha> -->`. A later run
+checks the lane's own thread for that exact marker before closing it again: a
+match means the fleet closed it at this head before and a person reopened it,
+and the rule leaves it alone until the head moves. `fleetforge` gains no verb
+for this — the PATCH goes straight through its transport, the same way
+`bin/fleet-rebase`'s `_close_relanded` closes a re-landed pull request.
+
+**A defect.** One issue per `(repo, plan)`, titled `lane tests for <plan> found
+a defect`, marked `Lane-defects-for: <plan>` in its body, found by listing the
+repository's issues (also through `fleetforge`'s transport, not a verb) rather
+than trusted to `triage.json`, which a later lane's digest overwrites. Its body
+is rebuilt from scratch each run, from every lane this run's document keeps for
+a defect — never accumulated across meetings. A later meeting with no defect
+lane leaves the issue open and adds one comment saying so; closing it is the
+owner's call. Each defect lane also gets one short comment linking the issue.
+
+**A write that fails.** Each step (a lane comment, the close, the issue create
+or edit) is retried up to three times, 2s then 8s apart, within the run. One
+still pending afterwards pages once, naming the lane, the step and the exact
+`fleet-triage <repo> <plan> --impl-sha <sha>` to retry it by hand — there is no
+automatic second triage of the same digest. The decision and every step's
+pending state are written to `triage.json` before the triage comment is even
+attempted, so a POST that reports failure but actually landed is recovered by
+the next run's thread-marker check, which runs the pending steps before
+returning "already posted".

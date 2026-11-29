@@ -706,6 +706,302 @@ def verify_document(doc, nonpass, lane_gaps, roots):
     return {"items": items, "gaps": gaps, "untriaged": untriaged, "notes": notes}
 
 
+# ------------------------------------------------- lane disposition (plan 0176)
+# After the triage comment is decided, every lane PR in this meeting gets a
+# disposition: closed (every non-pass is the lane's own fault), kept open with
+# an issue (a defect was found), kept open with a contract-needed note, or
+# kept open and paged (nobody could tell). docs/meeting-triage.md, "What
+# happens to the lane".
+DISPOSITION_PENDING = {"close": ["comment", "close"], "defect": ["issue", "comment"],
+                       "contract": ["comment"], "undetermined": ["comment"]}
+
+_RETRY_DELAYS = (2, 8)
+
+DEFECT_ISSUE_MARKER = "Lane-defects-for: "
+
+
+def lane_closed_marker(plan_id, lane_head):
+    """The marker a closing comment carries, so a later run can tell the fleet
+    already closed this lane at this exact head and a person reopened it."""
+    return f"<!-- eunomia:lane-closed plan={plan_id} head={lane_head} -->"
+
+
+def lane_disposition(ln, nonpass, verdict, triager_failed):
+    """D1's table, for one lane: (action, per-test classes). `action` is
+    `None` (nothing — every test passed), `"close"`, `"defect"`, `"contract"`
+    or `"undetermined"`. A non-pass absent from `verdict`'s verified items —
+    because the triager never answered it (`untriaged`) or its evidence did
+    not verify — counts as `undetermined`, never as whatever class it was
+    (mis)claimed under."""
+    lane_name = ln["runner"]
+    lane_nonpass = [n for n in nonpass if n["lane"] == lane_name]
+    if not lane_nonpass:
+        return None, []
+    if triager_failed or verdict is None:
+        return "undetermined", [{"test": n["test"], "class": "undetermined"} for n in lane_nonpass]
+    verified = {(i["lane"], i["test"]): i["class"] for i in verdict["items"] if i["verified"]}
+    classes = [{"test": n["test"], "class": verified.get((lane_name, n["test"]), "undetermined")}
+              for n in lane_nonpass]
+    uniq = {c["class"] for c in classes}
+    if uniq == {"test-harness-gap"}:
+        return "close", classes
+    if uniq & {"implementation-defect", "spec-or-contract-defect"}:
+        return "defect", classes
+    if "skip-needs-contract" in uniq:
+        return "contract", classes
+    return "undetermined", classes
+
+
+def _drain(pages):
+    out = []
+    for page in pages:
+        out.extend(page)
+    if pages.outcome != fleetforge.EXHAUSTED:
+        return None
+    return out
+
+
+def _lane_gate(forge, repo, lane_pr, expected_head):
+    """D1's own re-read, right before acting on a lane: (pull body, None) when
+    it is open and at `expected_head`; else (None, reason), reason one of
+    "unreadable", "not-open" or "moved"."""
+    st, body = forge.get_pull(repo, lane_pr)
+    if st != 200 or not isinstance(body, dict):
+        return None, "unreadable"
+    state = (body.get("state") or "").lower()
+    if state != "open" or body.get("merged"):
+        return None, "not-open"
+    head_sha = ((body.get("head") or {}).get("sha") or "")
+    if head_sha != expected_head:
+        return None, "moved"
+    return body, None
+
+
+def _lane_already_closed_by_fleet(forge, repo, lane_pr, plan_id, lane_head):
+    """True when the fleet's own author account already carries
+    `lane_closed_marker` for this exact head on this lane's thread — the
+    fleet closed it before and a person reopened it (D2). `None` when the
+    thread could not be read in full."""
+    out = _drain(fleetforge.paged(forge.list_issue_comments, repo, lane_pr))
+    if out is None:
+        return None
+    authors = lib.agent_roles()["author"].logins
+    marker = lane_closed_marker(plan_id, lane_head)
+    return any(_login(c) in authors and marker in (c.get("body") or "").split("\n") for c in out)
+
+
+def find_defect_issue(forge, repo, plan_id):
+    """(issue, None) for the one issue, by the fleet's author account,
+    carrying `Lane-defects-for: <plan>`; (None, None) when there is none;
+    (None, "unreadable") when the listing could not be read in full — never
+    read as "none", because creating one on a failed read is how duplicates
+    happen (D3). `fleetforge` holds no `list_issues` verb, so this goes
+    through its transport directly, the `fleet-rebase` `_close_relanded`
+    precedent."""
+    def verb(page, limit):
+        return forge._request("GET", f"/repos/{repo}/issues",
+                              query={"state": "all", "type": "issues", "page": page, "limit": limit})
+    out = _drain(fleetforge.paged(verb))
+    if out is None:
+        return None, "unreadable"
+    authors = lib.agent_roles()["author"].logins
+    marker = DEFECT_ISSUE_MARKER + plan_id
+    for it in out:
+        if _login(it) in authors and marker in (it.get("body") or "").split("\n"):
+            return it, None
+    return None, None
+
+
+def _retryable_status(status):
+    return status == 0 or (isinstance(status, int) and 500 <= status <= 599)
+
+
+def _retry_write(call, log, phase, **facts):
+    """Up to 3 attempts, 2s then 8s backoff, on a transport failure or a 5xx
+    (D2a). A 4xx is not retried."""
+    status, body = None, None
+    for attempt in range(3):
+        status, body = call()
+        log.note(phase, attempt=attempt + 1, status=status, **facts)
+        if not _retryable_status(status):
+            return status, body
+        if attempt < 2:
+            time.sleep(_RETRY_DELAYS[attempt])
+    return status, body
+
+
+def render_defect_issue_body(plan_id, repo, defect_entries, comment_url):
+    """D3: built once per run, for the plan, from every lane kept for a
+    defect in THIS digest — never accumulated across meetings."""
+    lines = [DEFECT_ISSUE_MARKER + plan_id, "",
+             "Meeting triage found a defect in one or more lanes' failing tests for this "
+             "plan. Closing this issue is the owner's call.", "",
+             f"Triage comment: {comment_url}", ""]
+    for d in defect_entries:
+        lines.append(f"### {repo}#{d['pr']}")
+        lines.append("")
+        for t in d["tests"]:
+            if t["class"] in ("implementation-defect", "spec-or-contract-defect"):
+                lines.append(f"- `{t['test']}` — {t['class']}: {_oneline(t['rationale'])}")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def _render_lane_comment(d, repo, plan_id, comment_url, issue_number):
+    lines = []
+    if d["action"] == "close":
+        lines += [lane_closed_marker(plan_id, d["lane_head"]), "",
+                 f"Closing: meeting triage ({comment_url}) classified every one of this "
+                 "lane's non-passing tests `test-harness-gap`:", ""]
+        for t in d["tests"]:
+            lines.append(f"- `{t['test']}` — {_oneline(t['rationale'])}")
+        lines += ["", "Reopen this pull request to bring it back; it will not be closed "
+                 "again at this head."]
+    elif d["action"] == "defect":
+        lines.append(f"Kept open: meeting triage ({comment_url}) found a defect in this "
+                     f"lane's failing tests, filed as {repo}#{issue_number}.")
+    elif d["action"] == "contract":
+        lines += [f"Kept open: meeting triage ({comment_url}) found this lane needs a "
+                 "contract decision on:", ""]
+        for t in d["tests"]:
+            if t["class"] == "skip-needs-contract":
+                lines.append(f"- `{t['test']}` — {_oneline(t['rationale'])}")
+    else:
+        lines.append(f"Kept open: meeting triage ({comment_url}) could not classify one or "
+                     "more of this lane's failing tests.")
+    return "\n".join(lines)
+
+
+def decide_dispositions(forge, repo, plan_id, findings, nonpass, verdict, failure):
+    """D1's decision, for every lane, made once per findings digest and
+    recorded before the triage comment is posted (D2a)."""
+    dispositions = []
+    for ln in findings["lanes"]:
+        action, classes = lane_disposition(ln, nonpass, verdict, bool(failure))
+        if action is None:
+            continue
+        rationale_by_test = {}
+        if verdict:
+            for i in verdict["items"]:
+                if i["lane"] == ln["runner"] and i["verified"]:
+                    rationale_by_test[i["test"]] = i["rationale"]
+        tests = [{"test": c["test"], "class": c["class"], "rationale": rationale_by_test.get(c["test"])}
+                 for c in classes]
+        dispositions.append({"pr": ln["pr"], "lane_head": ln["head_sha"], "runner": ln["runner"],
+                             "action": action, "tests": tests, "comment_id": None, "closed": False,
+                             "issue": None, "pending": list(DISPOSITION_PENDING[action]), "paged": []})
+    notice = None
+    if not any(d["action"] == "defect" for d in dispositions):
+        found, reason = find_defect_issue(forge, repo, plan_id)
+        if found is not None and (found.get("state") or "").lower() == "open":
+            notice = {"issue": found.get("number"), "pending": True, "comment_id": None}
+    return dispositions, notice
+
+
+def _ensure_defect_issue(forge, repo, plan_id, defect_entries, comment_url, log):
+    """The shared issue (D3): found and edited, or created. `None` — and
+    nothing written — when the lookup could not be read in full."""
+    found, reason = find_defect_issue(forge, repo, plan_id)
+    if reason == "unreadable":
+        log.note("issue-lookup-unreadable", repo=repo, plan=plan_id)
+        return None
+    body_text = render_defect_issue_body(plan_id, repo, defect_entries, comment_url)
+    if found is None:
+        status, obj = _retry_write(
+            lambda: forge._request("POST", f"/repos/{repo}/issues",
+                                   body={"title": f"lane tests for {plan_id} found a defect",
+                                         "body": body_text}),
+            log, "defect-issue-create", repo=repo, plan=plan_id)
+        number = obj.get("number") if isinstance(obj, dict) else None
+        return number if status in (200, 201) and isinstance(number, int) else None
+    number = found.get("number")
+    status, obj = _retry_write(
+        lambda: forge._request("PATCH", f"/repos/{repo}/issues/{number}", body={"body": body_text}),
+        log, "defect-issue-edit", repo=repo, plan=plan_id, issue=number)
+    return number if status in (200, 201) else None
+
+
+def _execute_disposition(d, repo, plan_id, impl_sha, forge, orch, log, comment_url, issue_number):
+    if not d["pending"]:
+        return
+    _, reason = _lane_gate(forge, repo, d["pr"], d["lane_head"])
+    if reason is not None:
+        log.note("lane-skip", repo=repo, pr=d["pr"], reason=reason)
+        return
+    if d["action"] == "close" and "comment" in d["pending"]:
+        # Checked only before OUR OWN closing comment goes up: once it has
+        # (this step no longer pending), the marker this same record is
+        # retrying to post is ours from THIS decision, never a sign that a
+        # person reopened an already-closed lane.
+        already = _lane_already_closed_by_fleet(forge, repo, d["pr"], plan_id, d["lane_head"])
+        if already is None:
+            log.note("lane-close-guard-unreadable", repo=repo, pr=d["pr"])
+            return
+        if already:
+            d["pending"] = []
+            return
+    failed_step = None
+    if "comment" in d["pending"]:
+        if d["action"] == "defect" and issue_number is None:
+            pass                     # the shared issue is not ready yet — try again next run
+        else:
+            body = _render_lane_comment(d, repo, plan_id, comment_url, issue_number)
+            status, comment = _retry_write(lambda: forge.create_issue_comment(repo, d["pr"], body),
+                                           log, "lane-comment", repo=repo, pr=d["pr"])
+            cid = comment.get("id") if isinstance(comment, dict) else None
+            if status in (200, 201) and isinstance(cid, int):
+                d["comment_id"] = cid
+                d["pending"].remove("comment")
+            else:
+                failed_step = "comment"
+    if d["action"] == "close" and "close" in d["pending"] and "comment" not in d["pending"]:
+        status, _b = _retry_write(
+            lambda: forge._request("PATCH", f"/repos/{repo}/pulls/{d['pr']}", body={"state": "closed"}),
+            log, "lane-close", repo=repo, pr=d["pr"])
+        if status in (200, 201):
+            d["closed"] = True
+            d["pending"].remove("close")
+        else:
+            failed_step = failed_step or "close"
+    if d["action"] == "defect" and issue_number is not None and "issue" in d["pending"]:
+        d["issue"] = issue_number
+        d["pending"].remove("issue")
+    if failed_step and "write-failed" not in d["paged"]:
+        orch.notify(f"meeting triage: {failed_step} failed for {repo}#{d['pr']}",
+                    f"retry: fleet-triage {repo} {plan_id} --impl-sha {impl_sha}")
+        d["paged"].append("write-failed")
+
+
+def execute_dispositions(record, repo, plan_id, impl_sha, forge, orch, log, comment_url):
+    """D2/D3/D4: runs every pending step this record still owes, for this
+    findings digest — the retry queue D2a describes. Idempotent: a step
+    already done (absent from `pending`) is never repeated."""
+    dispositions = record.get("dispositions") or []
+    defect_entries = [d for d in dispositions if d["action"] == "defect"]
+    issue_number = next((d["issue"] for d in defect_entries if d["issue"] is not None), None)
+    if issue_number is None and defect_entries and any("issue" in d["pending"] for d in defect_entries):
+        issue_number = _ensure_defect_issue(forge, repo, plan_id, defect_entries, comment_url, log)
+    for d in dispositions:
+        _execute_disposition(d, repo, plan_id, impl_sha, forge, orch, log, comment_url, issue_number)
+    undetermined = [d for d in dispositions if d["action"] == "undetermined" and "undetermined" not in d["paged"]]
+    if undetermined:
+        names = ", ".join(f"{repo}#{d['pr']}" for d in undetermined)
+        orch.notify(f"meeting triage: lane(s) undetermined for {plan_id}",
+                    f"{names}\ntriage comment: {comment_url}")
+        for d in undetermined:
+            d["paged"].append("undetermined")
+    notice = record.get("no_defect_notice")
+    if notice and notice.get("pending"):
+        body = (f"No lane's failing tests were classified a defect at this meeting "
+                f"({comment_url}).")
+        status, comment = _retry_write(lambda: forge.create_issue_comment(repo, notice["issue"], body),
+                                       log, "defect-issue-notice", repo=repo, issue=notice["issue"])
+        cid = comment.get("id") if isinstance(comment, dict) else None
+        if status in (200, 201) and isinstance(cid, int):
+            notice["comment_id"] = cid
+            notice["pending"] = False
+
+
 # ------------------------------------------------------------------- the comment
 def _strip_comments(text):
     """Every `<!--` removed, to a fixed point: removing one can join its
@@ -735,6 +1031,13 @@ def _cell(text, cap=200):
     t = "".join(" " if (ord(ch) < 32 or ch == "\x7f") else ch for ch in t)
     t = t.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     return _MD.sub(r"\\\1", t)
+
+
+def _oneline(text, cap=300):
+    """Free text collapsed to one line, no `<!--`, bounded. A lane-comment
+    rationale, never a raw multi-line quote: a standalone `Ack:`/`Plan:` line
+    cannot survive every line break collapsing into a space."""
+    return _collapse(_strip_comments(text if text is not None else ""))[:cap]
 
 
 def _link(base_url, repo, sha_for_root, cit):
@@ -972,11 +1275,16 @@ def run(repo, plan_id, impl_sha, dry_run=False, no_post=False, orch_mod=None):
                 "plan": plan_id, "impl_sha": impl_sha, "runner": runner, "model": None,
                 "prompt_sha256": None, "raw": None, "failure": None, "items": [], "gaps": [],
                 "untriaged": [], "notes": [], "posted_comment_id": None,
+                "dispositions": [], "no_defect_notice": None,
                 "lanes_not_run": [ln["runner"] for ln in findings["lanes"]
                                   if ln["run"]["outcome"] != "ran"] + [
                                       f"pr {n['pr']}" for n in findings["not_run"]]})
             print("nothing to triage: every test passed")
             return 0
+
+        forge = fleetforge.Forge(orch._forgejo_base_url(), orch._implbot_token(),
+                                 timeout=orch.forge_timeout())
+        pr = findings["impl"]["pr"]
 
         prior = None
         try:
@@ -990,12 +1298,15 @@ def run(repo, plan_id, impl_sha, dry_run=False, no_post=False, orch_mod=None):
         # that re-run must actually spawn rather than exit 0 as a no-op).
         if prior and isinstance(prior.get("posted_comment_id"), int) and not prior.get("failure"):
             log.note("already-done", digest=digest, comment=prior["posted_comment_id"])
+            # D2a: the already-done return still runs any disposition left
+            # pending from the run that posted this comment.
+            comment_url = (f"{orch._forgejo_base_url()}/{repo}/issues/{pr}"
+                          f"#issuecomment-{prior['posted_comment_id']}")
+            execute_dispositions(prior, repo, plan_id, impl_sha, forge, orch, log, comment_url)
+            _write_json(triage_path, prior)
             print(f"already posted: comment {prior['posted_comment_id']}")
             return 0
 
-        forge = fleetforge.Forge(orch._forgejo_base_url(), orch._implbot_token(),
-                                 timeout=orch.forge_timeout())
-        pr = findings["impl"]["pr"]
         comments = orch.read_thread(repo, pr, forge=forge, mod=fleetforge)
         if comments is None:
             raise Refuse(f"the thread of {repo}#{pr} could not be read in full — a truncated "
@@ -1005,6 +1316,16 @@ def run(repo, plan_id, impl_sha, dry_run=False, no_post=False, orch_mod=None):
         for c in comments:
             if _login(c) in authors and ok_marker in (c.get("body") or "").split("\n"):
                 log.note("already-done", digest=digest, comment=c.get("id"))
+                # D2a: the triage comment exists (even though this process's
+                # OWN post attempt once reported failure) — recover its id
+                # from the thread and run any disposition still pending in
+                # the local record for this exact digest.
+                cid = c.get("id")
+                if prior is not None and isinstance(cid, int):
+                    prior["posted_comment_id"] = cid
+                    comment_url = f"{orch._forgejo_base_url()}/{repo}/issues/{pr}#issuecomment-{cid}"
+                    execute_dispositions(prior, repo, plan_id, impl_sha, forge, orch, log, comment_url)
+                    _write_json(triage_path, prior)
                 print(f"already posted: comment {c.get('id')}")
                 return 0
 
@@ -1049,13 +1370,16 @@ def run(repo, plan_id, impl_sha, dry_run=False, no_post=False, orch_mod=None):
         ctx = {"repo": repo, "plan_id": plan_id, "impl_sha": impl_sha, "findings": findings,
                "digest": digest, "runner": runner, "model": model, "nonpass": nonpass,
                "lane_gaps": lane_gaps, "base_url": orch._forgejo_base_url()}
+        dispositions, no_defect_notice = decide_dispositions(forge, repo, plan_id, findings,
+                                                             nonpass, verdict, failure)
         record = {"schema": TRIAGE_SCHEMA_NAME, "findings_digest": digest, "repo": repo,
                   "plan": plan_id, "impl_sha": impl_sha, "runner": runner, "model": model,
                   "prompt_sha256": prompt_sha, "raw": doc, "failure": failure,
                   "items": verdict["items"] if verdict else [],
                   "gaps": verdict["gaps"] if verdict else [],
                   "untriaged": verdict["untriaged"] if verdict else [],
-                  "notes": verdict["notes"] if verdict else [], "posted_comment_id": None}
+                  "notes": verdict["notes"] if verdict else [], "posted_comment_id": None,
+                  "dispositions": dispositions, "no_defect_notice": no_defect_notice}
         _write_json(triage_path, record)
         body = render_comment(ctx, verdict, failure)
         if len(body) > COMMENT_CAP:
@@ -1075,6 +1399,9 @@ def run(repo, plan_id, impl_sha, dry_run=False, no_post=False, orch_mod=None):
             raise Refuse(f"posting the comment failed (HTTP {status}); triage.json holds the result "
                          "and a rerun will post it without spawning the triager again")
         record["posted_comment_id"] = cid
+        _write_json(triage_path, record)
+        comment_url = f"{orch._forgejo_base_url()}/{repo}/issues/{pr}#issuecomment-{cid}"
+        execute_dispositions(record, repo, plan_id, impl_sha, forge, orch, log, comment_url)
         _write_json(triage_path, record)
         log.note("posted", comment=cid, exit=code)
         print(f"comment: {repo}#{pr} {cid}")
