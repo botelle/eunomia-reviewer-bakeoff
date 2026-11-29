@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""fleet-depsd — the table owner for an owner attestation of an `external:`
+dependency (plan 0180).
+
+`bin/fleet-watch` dispatches a plan held on `external:<slug>` once a row for
+that slug exists in `dependency_attestation`. This program owns that table's
+schema (`SCHEMA`, loaded by `bin/fleet-db-migrate` like every other owner's)
+and `dependency_attestation_change`, its one-row-per-change history.
+
+THIS PROGRAM HAS NO WRITE PATH. There is no `attest` or `revoke` subcommand,
+and no library function either writes. Plan 0181 adds `serve`, whose
+authenticated POST is the only writer (owner decision, 2026-11-02) — a CLI
+here could not tell the owner from a dispatched agent (`bin/orchestrator`'s
+`_ENV_ALLOW` strips `EUNOMIA_SESSION`), so the one credential that can write
+is a keyvault token only `fleet-depsd serve` and lynceus can fetch.
+
+  fleet-depsd attestations [--json]      every attested slug, read-only
+
+`FLEET_DB` overrides the database path, as it does for every other owner.
+"""
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import sqlite3
+import sys
+from pathlib import Path
+
+BIN = Path(__file__).resolve().parent
+
+_lib_loader = importlib.machinery.SourceFileLoader("fleetlib", str(BIN / "fleetlib.py"))
+_lib_spec = importlib.util.spec_from_loader("fleetlib", _lib_loader)
+lib = importlib.util.module_from_spec(_lib_spec)
+_lib_loader.exec_module(lib)
+
+DB = os.path.expanduser(os.environ.get("FLEET_DB", str(lib.fleet_dir() / "fleet.db")))
+
+# `dependency_attestation` holds current state only, one row per slug;
+# `dependency_attestation_change` is the append-only history plan 0181's
+# writer appends to. Neither carries a `created_by`/`updated_by` column — the
+# change table carries the actor, and a last-writer column on the row itself
+# would be one overwritten cell dressed as an audit trail.
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS dependency_attestation (
+  slug        TEXT NOT NULL PRIMARY KEY,
+  note        TEXT,
+  created_at  REAL NOT NULL,
+  updated_at  REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS dependency_attestation_change (
+  id          TEXT NOT NULL PRIMARY KEY,   -- ULID from the writer, not a sequence
+  slug        TEXT NOT NULL,
+  action      TEXT NOT NULL,               -- 'attest' | 'revoke'
+  note        TEXT,
+  actor       TEXT NOT NULL,
+  source      TEXT NOT NULL,
+  created_at  REAL NOT NULL,
+  updated_at  REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS dependency_attestation_change_slug
+  ON dependency_attestation_change(slug, created_at);
+"""
+
+_LATEST_ACTOR = """
+SELECT c.slug, c.actor FROM dependency_attestation_change c
+WHERE c.created_at = (
+  SELECT MAX(c2.created_at) FROM dependency_attestation_change c2
+  WHERE c2.slug = c.slug)
+"""
+
+
+class StoreUnreadable(Exception):
+    """The database, or its tables, could not be read — reported, never an
+    empty answer (the same rule `bin/fleet-ci`'s `_Absent` enforces)."""
+
+
+def _connect_ro(path):
+    """A read-only connection onto `path`'s `dependency_attestation` tables.
+    Raises `StoreUnreadable` rather than returning an empty result, so a
+    missing database or table is never told apart from "nothing attested"."""
+    if not os.path.exists(path):
+        raise StoreUnreadable(f"no database at {path} — run fleet-db-migrate")
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    have = {r[0] for r in con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    if "dependency_attestation" not in have:
+        raise StoreUnreadable(
+            f"{path} has no dependency_attestation table — run fleet-db-migrate")
+    return con
+
+
+def attestations(db_path=None):
+    """[{"slug", "note", "created_at", "updated_at", "actor"}, ...], newest
+    actor per slug, ordered by slug. `actor` is None when the row predates
+    any change record (plan 0181's writer always appends one)."""
+    con = _connect_ro(db_path or DB)
+    try:
+        actor_by_slug = dict(con.execute(_LATEST_ACTOR).fetchall())
+        rows = con.execute(
+            "SELECT slug, note, created_at, updated_at FROM dependency_attestation "
+            "ORDER BY slug").fetchall()
+    finally:
+        con.close()
+    return [{"slug": slug, "note": note, "created_at": created_at,
+             "updated_at": updated_at, "actor": actor_by_slug.get(slug)}
+            for slug, note, created_at, updated_at in rows]
+
+
+def cmd_attestations(args):
+    try:
+        rows = attestations(args.db)
+    except StoreUnreadable as e:
+        print(f"fleet-depsd: {e}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(rows))
+        return 0
+    if not rows:
+        print("no dependency_attestation rows")
+        return 0
+    for row in rows:
+        print(f"{row['slug']:60} {row['actor'] or '?':20} {row['note'] or ''}")
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="fleet-depsd", description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("attestations")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--db", default=None, help="override FLEET_DB for this call")
+    args = ap.parse_args(argv)
+    if args.cmd == "attestations":
+        return cmd_attestations(args)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
