@@ -1,6 +1,6 @@
 ---
 id: 0208-a-codex-cli-upgrade-passes-a-canary-before-it-is-linked
-status: ready
+status: done
 repo: operator/eunomia
 zone: public
 tier: 2
