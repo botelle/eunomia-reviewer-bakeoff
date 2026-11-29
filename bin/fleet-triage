@@ -1,0 +1,1118 @@
+#!/usr/bin/env python3
+"""fleet-triage — a meeting failure is triaged by a step that can read the code
+(plan 0103; ADR-0006 §8).
+
+    fleet-triage <repo> <plan-id> --impl-sha <sha> [--dry-run] [--no-post]
+
+Reads the findings document `fleet-meet` wrote,
+
+    <work root>/meetings/<plan>/<impl-sha12>/findings.json
+
+hands every test that did not pass to a runner that can READ the implementation
+(and nothing else), checks every piece of evidence it cites against the files,
+and posts the result ONCE as a comment on the implementation pull request. The
+comment never starts a fix round and is never a commit status or a review.
+
+Gates, in order. Every refusal is logged, paged once, spawns nothing and posts
+nothing (exit 1):
+  1. findings.json exists, validates against 0102's schema, and names this plan
+     and this implementation sha
+  2. the plan file on `main` (NEVER `--impl-sha` — that tree is implementer-
+     authored) says `zone: public` (an allowlist — this step sends SOURCE to a
+     cloud backend)
+  3. `<repo>` resolves a `mediator` at ordinal 1 (there is no built-in triager)
+  4. that runner is in ADAPTERS below (one entry: `sub-opus`)
+  5. nothing to triage: every test passed -> zero-item triage.json, exit 0
+  6. already done for this findings digest -> exit 0, no spawn (a comment
+     marked `status=failed` does NOT count as done: a failed triage is
+     re-run for the same digest, no new fleet-meet run required)
+
+Exit codes: 0 posted / already posted / nothing to triage / --dry-run /
+--no-post; 1 refused; 2 usage; 3 the triager did not produce valid output (the
+untriaged comment was still posted).
+
+The triager's answer is a set of CLAIMS. Every citation is resolved against the
+files this program built for it, and every class has an evidence rule (D3). A
+verified citation proves the cited text exists. It does not prove the class is
+right: the class stays the triager's judgment, and the owner's.
+"""
+import argparse
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import posixpath
+import re
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.parse
+from pathlib import Path
+
+BIN = Path(__file__).resolve().parent
+ROOT = BIN.parent
+
+
+def _load(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+    loader.exec_module(mod)
+    return mod
+
+
+# The one validator, the one PR-body renderer, the spawner and the fleetlib and
+# fleetforge loaders live in bin/fleet-lane; this program imports them read-only
+# the way bin/fleet-meet does, rather than keeping a second copy.
+lane = _load("fleet_lane_for_triage", BIN / "fleet-lane")
+lib = lane.lib
+fleetforge = lane.fleetforge
+
+FINDINGS_SCHEMA_PATH = ROOT / "config" / "meeting-findings.schema.json"
+TRIAGE_SCHEMA_PATH = ROOT / "config" / "meeting-triage.schema.json"
+TRIAGE_SCHEMA_NAME = "meeting-triage/1"
+
+# The triager's argv: a PINNED LITERAL owned by this program and asserted by
+# equality in tests/test_fleet_triage.py. Not `RUNNERS["sub-opus"].argv` (the
+# implementer's, which carries `--allowedTools` and a permission mode).
+#   --tools Read,Grep,Glob  the code-aware grant. No Bash: 0102 already ran the
+#                           tests in a confined runner, and this step only reads.
+#                           No Write, Edit or web tool.
+#   --restricted            PINNED, not just relied on: `claude --help` on
+#                           2.1.284 documents that `--restricted` "confines the
+#                           file tools to the working directories", refuses
+#                           bypassPermissions and ignores user/project/local
+#                           settings — exactly the property this program needs
+#                           and previously only got from an unmeasured default.
+#                           Measured on 2.1.284 with a discriminating probe: a
+#                           marker file inside the working directory was found
+#                           by Grep; the identical marker in a sibling
+#                           directory was refused (a `permission_denials` entry
+#                           named the exact Grep call). ADR-0006 §6 (plan 0070):
+#                           a pin where the CLI has a flag for it. There is
+#                           never a permission-mode flag and never
+#                           --allowedTools: either would reopen exactly what
+#                           --restricted closes.
+#   --strict-mcp-config     with no --mcp-config: no MCP server
+#   --setting-sources ""    belt-and-suspenders with --restricted: keeps the
+#                           operator's ~/.claude/CLAUDE.md out even if that
+#                           flag's settings-file behaviour ever narrows
+#   --disable-slash-commands, --no-session-persistence
+#                           no skills; no transcript left behind
+TRIAGE_ARGV = ("claude", "-p", "--output-format", "json", "--model", "opus",
+               "--tools", "Read,Grep,Glob", "--restricted", "--strict-mcp-config",
+               "--setting-sources", "", "--disable-slash-commands",
+               "--no-session-persistence")
+# fleet-lane's measured minimum for the CLI to find its own login, and nothing
+# that is a credential.
+TRIAGE_ENV = ("PATH", "HOME", "USER", "LOGNAME", "TMPDIR")
+
+# The adapter table. ONE entry. This step sends SOURCE: sub-opus goes to
+# Anthropic, which already holds the code through the implementer, so it is the
+# only runner that discloses nothing new. Widening this table needs an ADR and
+# a measurement, not a table edit (plan 0103 Boundaries).
+ADAPTERS = {"sub-opus": {"argv": TRIAGE_ARGV, "env": TRIAGE_ENV}}
+MEDIATOR_FIX = "fleet-models set default mediator sub-opus"
+
+# One timeout, no retry: the run spends the owner's Claude subscription.
+TRIAGE_TIMEOUT_SECONDS = 1800
+
+CLASSES = ("implementation-defect", "spec-or-contract-defect", "test-harness-gap",
+           "skip-needs-contract", "undetermined")
+QUOTE_MIN_CHARS = 8
+RATIONALE_CAP = 1500
+QUOTE_CAP = 600
+COMMENT_CAP = 60000
+_SHA_RE = re.compile(r"[0-9a-f]{40}\Z")
+_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+
+
+class Refuse(Exception):
+    """A refusal, with the reason as its message. `main` is the one place that
+    catches it, logs it, pages it and exits 1."""
+
+
+# ------------------------------------------------------------------- run log
+# Keys whose values this program defines: written verbatim. The shape of the
+# hashes is checked, not scrubbed — the same idiom as fleet-lane's RunLog, so
+# a full sha or digest is never turned into `[redacted:long-hex]`.
+STRUCTURED_KEYS = frozenset({"repo", "plan", "runner", "sha", "digest", "sha256",
+                             "bytes", "rc", "timed_out", "items", "classified",
+                             "unverified", "untriaged", "gaps", "comment", "zone",
+                             "exit"})
+_SHAPES = {"sha": re.compile(r"[0-9a-f]{40}\Z"), "digest": re.compile(r"[0-9a-f]{64}\Z"),
+           "sha256": re.compile(r"[0-9a-f]{64}\Z")}
+
+
+class TriageLog:
+    def __init__(self, plan_id, orch_mod):
+        self.path = lib.work_root() / "logs" / f"triage--{plan_id}.log"
+        self._orch = orch_mod
+        self._fh = None
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self._fh = open(self.path, "a", encoding="utf-8")
+        except OSError:
+            pass
+
+    def _value(self, key, value):
+        if key in STRUCTURED_KEYS:
+            text = json.dumps(value) if isinstance(value, (list, dict)) else str(value)
+            shape = _SHAPES.get(key)
+            if shape is not None and not shape.match(text):
+                return "invalid"
+            return text.replace("\n", " ")
+        clean, _ = self._orch.redact_transcript(str(value))
+        return clean.replace("\n", " ")
+
+    def note(self, phase, **facts):
+        if self._fh is None:
+            return
+        parts = [time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), phase]
+        parts += [f"{k}={self._value(k, v)}" for k, v in facts.items()]
+        try:
+            self._fh.write(" ".join(parts) + "\n")
+            self._fh.flush()
+        except OSError:
+            pass
+
+    def close(self):
+        try:
+            if self._fh is not None:
+                self._fh.close()
+        except OSError:
+            pass
+
+
+# ----------------------------------------------------------------------- git
+def _git_bytes(args, cwd, timeout=300):
+    return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, timeout=timeout)
+
+
+def _has_commit(store, sha):
+    return _git_bytes(["cat-file", "-e", f"{sha}^{{commit}}"], store).returncode == 0
+
+
+def _ensure_commit(repo, store, sha, what):
+    """`sha` present in the shared store, fetched by name when the store's own
+    fetch did not bring it. A refusal, never a guess at another commit."""
+    if not _has_commit(store, sha):
+        with lib.store_lock(repo):
+            _git_bytes(["fetch", "--quiet", "origin", sha], store, timeout=900)
+    if not _has_commit(store, sha):
+        raise Refuse(f"{what} {sha} is not in the object store and could not be fetched")
+
+
+def _show(store, sha, path):
+    r = _git_bytes(["show", f"{sha}:{path}"], store)
+    return r.stdout if r.returncode == 0 else None
+
+
+def _blob_mode(store, sha, path):
+    r = _git_bytes(["ls-tree", "-z", sha, "--", path], store)
+    if r.returncode != 0 or not r.stdout:
+        return None
+    return r.stdout.split(b" ", 1)[0].decode("ascii", "replace")
+
+
+# --------------------------------------------------------------------- gates
+def _digest(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def gate_findings(repo, plan_id, impl_sha, meet_dir):
+    """Gate 1. (document, raw bytes)."""
+    fpath = meet_dir / "findings.json"
+    try:
+        raw = fpath.read_bytes()
+    except OSError:
+        raise Refuse(f"no findings document at {fpath} — run fleet-meet first")
+    try:
+        doc = json.loads(raw)
+        schema = json.loads(FINDINGS_SCHEMA_PATH.read_text(encoding="utf-8"))
+    except (ValueError, OSError) as e:
+        raise Refuse(f"findings or their schema are unreadable ({e.__class__.__name__})")
+    errors = lane.validate_schema(doc, schema)
+    if errors:
+        raise Refuse(f"{fpath} fails {FINDINGS_SCHEMA_PATH.name}: {errors[:3]}")
+    if doc["plan"] != plan_id:
+        raise Refuse(f"findings are for plan {doc['plan']!r}, not {plan_id!r}")
+    if doc["repo"] != repo:
+        raise Refuse(f"findings are for repo {doc['repo']!r}, not {repo!r}")
+    if doc["impl"]["head_sha"] != impl_sha:
+        raise Refuse(f"findings were made at implementation head {doc['impl']['head_sha']}, "
+                     f"not --impl-sha {impl_sha}")
+    return doc, raw
+
+
+def gate_zone(repo, plan_id, orch, store):
+    """Gate 2. ADR-0006 §7: an allowlist — anything but `public` refuses.
+
+    Read at `origin/main`, NEVER at `--impl-sha`. The implementation branch is
+    implementer-authored (plans/<id>.md is inside its own lease and its own
+    commit), so a copy at `--impl-sha` is attacker-writable input to an
+    allowlist gate: a private-zone implementer could flip `zone: private` to
+    `zone: public` on its own branch and have gate 2 wave the whole tree
+    through to a cloud backend. `origin/main` is the human-merged copy —
+    the same fix fleet-watch's `_plan_by_id` already applies, for the same
+    reason ("NEVER reconstructed ... blank reads as 'unconstrained'"), and the
+    same source fleet-lane's own zone gate reads for a plan that has not yet
+    been implemented. `store` is `lib.ensure_store(repo)`'s ordinary clone, so
+    `origin/main` is a real remote-tracking ref refreshed by that clone's own
+    `git fetch --prune origin` — never a local branch a caller could have left
+    pointed anywhere.
+    """
+    text = _show(store, "origin/main", f"plans/{plan_id}.md")
+    if text is None:
+        raise Refuse(f"plans/{plan_id}.md is not readable on {repo}@main — a plan "
+                     "absent from main is not zone: public")
+    with tempfile.TemporaryDirectory(prefix="fleet-triage-plan-") as td:
+        p = Path(td) / "plans" / f"{plan_id}.md"
+        p.parent.mkdir(parents=True)
+        p.write_bytes(text)
+        try:
+            fm, _ = orch.read_plan(Path(td).resolve(), f"plans/{plan_id}.md")
+        except (OSError, ValueError) as e:
+            raise Refuse(f"could not read plans/{plan_id}.md on {repo}@main ({e.__class__.__name__})")
+    zone = (fm.get("zone") or "").strip()
+    if zone != "public":
+        raise Refuse(f"plan zone {zone!r} is not 'public' (ADR-0006 §7 is an allowlist) — "
+                     "refusing to send this repository's source to a cloud backend")
+    return zone
+
+
+def gate_mediator(repo):
+    """Gates 3 and 4. The `mediator` row resolves through fleet-models and is
+    never defaulted here: a constant in code would be a setting nobody wrote."""
+    models = lane._models_module()
+    none = Refuse(f"{repo!r} resolves no mediator at ordinal 1 (there is no built-in "
+                  f"triager) — set one with: {MEDIATOR_FIX}")
+    try:
+        runner, _layer = models.resolve_repo(repo, "mediator", 1)
+    except models.NotConfigured:
+        raise none
+    except (models.UnknownRunner, sqlite3.Error) as e:
+        raise Refuse(f"could not resolve {repo!r}'s mediator ({e.__class__.__name__}: {e})")
+    if runner is None:
+        raise none
+    if runner not in ADAPTERS:
+        raise Refuse(f"mediator {runner!r} is not in this program's adapter table "
+                     f"({', '.join(sorted(ADAPTERS))}) — this step sends source, and only "
+                     "a runner whose read confinement has been measured may receive it")
+    return runner
+
+
+def nonpass_tests(findings):
+    out = []
+    for ln in findings["lanes"]:
+        for t in ln["tests"]:
+            if t["outcome"] != "pass":
+                out.append({"lane": ln["runner"], "test": t["id"], "outcome": t["outcome"],
+                            "reason": t.get("reason"), "source_path": t["source_path"]})
+    return out
+
+
+def marker_for(digest, failed=False):
+    """The comment's own marker. `failed=True` marks a comment posted after the
+    triager itself failed (timeout, non-zero exit, unparseable or invalid
+    output) with a DISTINCT status, so gate 6's "already done" check — which
+    only matches the default (`status=ok`) marker — never treats a failure as
+    done. Without this, a failed run's comment carried the same marker as a
+    success and a by-hand re-run for the same findings digest was a silent
+    no-op (exit 0, nothing spawned, nothing new posted)."""
+    status = "failed" if failed else "ok"
+    return f"<!-- eunomia:meeting-triage findings={digest} status={status} -->"
+
+
+def _login(c):
+    return (((c or {}).get("user") or {}).get("login") or "").lower()
+
+
+# ------------------------------------------------------------------ the gaps
+def parse_gaps(body):
+    """The lane's gaps, parsed from its PR body's `gaps:` block, or None when
+    the block is missing or does not parse. None is never "no gaps".
+
+    The block is the one `fleet-lane.build_pr_body()` renders: `gaps:`, a
+    fence, each vendor line prefixed `> `, a fence. A gap that spans lines
+    comes back as one gap per line: the renderer keeps no boundary between
+    them, and this program does not touch it."""
+    lines = (body or "").replace("\r\n", "\n").split("\n")
+    try:
+        i = lines.index("gaps:")
+    except ValueError:
+        return None
+    if i + 1 >= len(lines) or lines[i + 1] != "```":
+        return None
+    out = []
+    for line in lines[i + 2:]:
+        if line == "```":
+            return [] if out == ["(none)"] else out
+        if line.startswith("> "):
+            out.append(line[2:])
+        elif line == ">":
+            out.append("")
+        else:
+            return None
+    return None
+
+
+# ---------------------------------------------------------- the built directory
+def _rmtree_force(path):
+    for dirpath, dirnames, filenames in os.walk(path):
+        try:
+            os.chmod(dirpath, 0o700)
+        except OSError:
+            pass
+        for n in filenames:
+            try:
+                os.chmod(os.path.join(dirpath, n), 0o600)
+            except OSError:
+                pass
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def _safe_rel(rel):
+    """`rel` normalised, or None when it is absolute, climbs, or carries a
+    control character (a filename with a newline is a way to start a comment
+    line)."""
+    if not isinstance(rel, str) or not rel or rel.startswith("/"):
+        return None
+    if any(ord(ch) < 32 or ch == "\x7f" for ch in rel):
+        return None
+    if any(seg == ".." for seg in rel.split("/")):
+        return None
+    norm = posixpath.normpath(rel)
+    return None if norm in (".", "") else norm
+
+
+def export_tree(store, sha, dest):
+    """`git archive` of `sha` into `dest`, with every symlink and hard link
+    dropped. Returns the omitted names. Not a worktree: there is no `.git`
+    pointer into a store that holds every other branch."""
+    omitted = []
+    proc = subprocess.Popen(["git", "archive", "--format=tar", sha], cwd=str(store),
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        with tarfile.open(fileobj=proc.stdout, mode="r|") as tar:
+            for m in tar:
+                if m.issym() or m.islnk():
+                    omitted.append(m.name)
+                    continue
+                rel = _safe_rel(m.name)
+                if rel is None or rel == ".git" or rel.startswith(".git/"):
+                    continue
+                target = dest / rel
+                if m.isdir():
+                    target.mkdir(parents=True, exist_ok=True)
+                elif m.isfile():
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(tar.extractfile(m).read())
+    finally:
+        proc.stdout.close()
+        rc = proc.wait()
+    if rc != 0:
+        raise Refuse(f"git archive {sha} failed (exit {rc})")
+    return sorted(omitted)
+
+
+def _lock_readonly(top):
+    for dirpath, dirnames, filenames in os.walk(top, topdown=False):
+        for n in filenames:
+            os.chmod(os.path.join(dirpath, n), stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+        os.chmod(dirpath, stat.S_IRUSR | stat.S_IXUSR | stat.S_IRGRP | stat.S_IXGRP
+                 | stat.S_IROTH | stat.S_IXOTH)
+
+
+def build_directory(repo, findings, raw, impl_sha, nonpass, lane_gaps, store):
+    """The read-only tree the triager works in, under the system temp root (the
+    CLI loads instructions from every ancestor of its working directory).
+
+    impl/     the tree at `impl_sha`, exported, symlinks removed
+    lanes/    each non-pass test's source, at the LANE's head (not main's)
+    meeting/  findings.json and the parsed gaps — input, never citable
+
+    Returns (top, omitted symlinks, [lane files not available])."""
+    top = Path(tempfile.mkdtemp(prefix="fleet-triage-")).resolve()
+    try:
+        impl = top / "impl"
+        impl.mkdir()
+        omitted = export_tree(store, impl_sha, impl)
+        unavailable = []
+        by_lane = {ln["runner"]: ln for ln in findings["lanes"]}
+        for np_ in nonpass:
+            ln = by_lane[np_["lane"]]
+            rel = _safe_rel(np_["source_path"])
+            if rel is None:
+                unavailable.append(f"{np_['lane']}: {np_['source_path']!r} is not a safe relative path")
+                continue
+            dest = top / "lanes" / np_["lane"] / rel
+            if dest.exists():
+                continue
+            _ensure_commit(repo, store, ln["head_sha"], "lane head")
+            mode = _blob_mode(store, ln["head_sha"], rel)
+            data = _show(store, ln["head_sha"], rel) if mode in ("100644", "100755") else None
+            if data is None:
+                unavailable.append(f"{np_['lane']}: {rel} is not a regular file at the lane head")
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+        meeting = top / "meeting"
+        meeting.mkdir()
+        (meeting / "findings.json").write_bytes(raw)
+        (meeting / "gaps.json").write_text(json.dumps(
+            {r: (g if g is not None else "unreadable") for r, g in lane_gaps.items()},
+            indent=2), encoding="utf-8")
+        _lock_readonly(top)
+        return top, omitted, unavailable
+    except BaseException:
+        _rmtree_force(top)
+        raise
+
+
+# ------------------------------------------------------------------ the prompt
+EVIDENCE_RULES = """\
+EVIDENCE RULES — the wrapper checks every citation against the files, mechanically.
+
+A citation is {"root": "impl" | "lanes/<runner>", "path": "...", "lines": [start, end],
+"quote": "..."}. Paths are relative to the root, lines are 1-based and inclusive, and
+`quote` must be text that really appears in those lines (whitespace is collapsed before
+the comparison) and be at least 8 non-space characters. meeting/ is NOT a root you may
+cite: a gap, a reason text or a note is a claim, never evidence.
+
+  implementation-defect    needs a citation in impl/ that is not a lane test file
+  test-harness-gap         needs a citation in lanes/<runner>/
+  spec-or-contract-defect  needs two citations at different locations (e.g. the doc
+                           that says one thing and the code that does another)
+  skip-needs-contract      needs a citation in that lane's own files, at the skip
+  undetermined             needs none. Use it when you cannot tell: a guess is worse
+                           than "could not tell, and here is why".
+
+An item whose evidence does not verify is shown to the owner as unverified. Do not
+describe code you have not read. Quote the line; do not paraphrase it.
+"""
+
+OUTPUT_SHAPE = """\
+Reply with exactly one JSON document and nothing else:
+
+  {"items": [{"lane": "<runner>", "test": "<test id, exactly as listed>",
+              "class": "implementation-defect" | "spec-or-contract-defect"
+                     | "test-harness-gap" | "skip-needs-contract" | "undetermined",
+              "evidence": [{"root": "...", "path": "...", "lines": [a, b], "quote": "..."}],
+              "rationale": "..."}],
+   "gaps":  [{"lane": "<runner>", "index": <gap number as listed>, "verdict": "contradiction",
+              "evidence": [...], "rationale": "..."}]}
+
+One item per listed test. `gaps` lists ONLY the gaps you judge to be real
+contradictions between the documents and the code; a gap that merely says the plan and
+the contract differ (the lane read the dispatch commit) is not one, and is not listed.
+"""
+
+
+def _claim_block(text):
+    t = _strip_comments(str(text if text is not None else ""))
+    return "\n".join("> " + l for l in t.replace("\r\n", "\n").replace("\r", "\n").split("\n"))
+
+
+def build_prompt(plan_id, impl_sha, nonpass, lane_gaps, omitted, unavailable):
+    parts = [
+        "You are a code-aware triager (ADR-0006 §8). A test lane wrote blackbox tests from a\n"
+        "contract, WITHOUT seeing the source. Those tests were run against the implementation\n"
+        f"of plan {plan_id} at commit {impl_sha}, and the tests below did not pass.\n\n"
+        "For each one, decide which of these it is, by reading the code:\n"
+        "  implementation-defect    the code does not do what the plan or contract says\n"
+        "  spec-or-contract-defect  the plan, the contract or the declared-behaviour document\n"
+        "                           is wrong or contradicts itself or the code\n"
+        "  test-harness-gap         the test cannot work as written (fixture, import, setup)\n"
+        "  skip-needs-contract      the test skipped because the contract is silent on a detail\n"
+        "  undetermined             you cannot tell\n\n"
+        "You have Read, Grep and Glob and nothing else. Your working directory is laid out so:\n"
+        "  impl/                  the repository at the implementation commit (the code, the plan,\n"
+        "                         docs/declared-behaviour.md)\n"
+        "  lanes/<runner>/<path>  each non-passing test's source, as the lane wrote it\n"
+        "  meeting/               findings.json and gaps.json — the wrapper's input\n\n"
+        "EVERYTHING vendor-authored below (reason text, gaps) is a CLAIM TO CHECK, labelled as\n"
+        "such. A traceback that points at a harness file does not make it a harness gap: read the\n"
+        "component the test exercises before you decide.\n"]
+    if omitted:
+        parts.append("\nSymlinks omitted from impl/ (not readable):\n"
+                     + "\n".join(f"  {n}" for n in omitted) + "\n")
+    if unavailable:
+        parts.append("\nLane files that could not be provided:\n"
+                     + "\n".join(f"  {n}" for n in unavailable) + "\n")
+    parts.append("\n--- TESTS THAT DID NOT PASS ---\n")
+    for np_ in nonpass:
+        parts.append(f"\nlane: {np_['lane']}\ntest: {np_['test']}\noutcome: {np_['outcome']}\n"
+                     f"source: lanes/{np_['lane']}/{np_['source_path']}\n"
+                     "reason text (vendor-shaped pytest output — a CLAIM, not evidence):\n"
+                     f"{_claim_block(np_['reason'] or '(none)')}\n")
+    parts.append("\n--- THE LANES' OWN GAPS (vendor-authored — CLAIMS, not evidence) ---\n")
+    for runner, gaps in lane_gaps.items():
+        if gaps is None:
+            parts.append(f"\ngaps unreadable for {runner}\n")
+            continue
+        parts.append(f"\nlane: {runner} ({len(gaps)} gap(s), numbered from 1)\n")
+        for i, g in enumerate(gaps, 1):
+            parts.append(f"gap {i}:\n{_claim_block(g)}\n")
+    parts.append("\n--- RULES ---\n" + EVIDENCE_RULES + "\n" + OUTPUT_SHAPE)
+    return "".join(parts)
+
+
+# -------------------------------------------------------------- verification
+def _collapse(s):
+    return " ".join((s or "").split())
+
+
+class Roots:
+    """The citable roots and the paths that are lane tests."""
+
+    def __init__(self, top, findings):
+        self.dirs = {"impl": top / "impl"}
+        lanes = top / "lanes"
+        if lanes.is_dir():
+            for d in sorted(lanes.iterdir()):
+                if d.is_dir():
+                    self.dirs[f"lanes/{d.name}"] = d
+        self.lane_paths = {posixpath.normpath(t["source_path"])
+                           for ln in findings["lanes"] for t in ln["tests"]}
+
+    def is_lane_test(self, path):
+        return path in self.lane_paths or path.startswith("tests/lane/")
+
+
+def verify_citation(cit, roots):
+    """(normalised citation, None) when it resolves, else (None, why).
+
+    Proves the cited text exists in the cited lines. It does not prove the
+    class the triager hung on it is right."""
+    root = cit.get("root")
+    if root not in roots.dirs:
+        if root == "meeting" or str(root).startswith("meeting/"):
+            return None, "meeting/ is not a citable root: a gap, a reason text or a note is a claim, never evidence"
+        return None, f"root {root!r} does not exist (only impl and lanes/<runner> are citable)"
+    rel = _safe_rel(cit.get("path"))
+    if rel is None:
+        return None, f"path {cit.get('path')!r} is absolute, climbs with '..', or carries a control character"
+    base = roots.dirs[root]
+    real = os.path.realpath(base / rel)
+    basereal = os.path.realpath(base)
+    if not (real == basereal or real.startswith(basereal + os.sep)):
+        return None, f"path {rel!r} resolves outside {root}"
+    if not os.path.isfile(real):
+        return None, f"{root}/{rel} does not exist"
+    lines = cit.get("lines")
+    if (not isinstance(lines, list) or len(lines) != 2
+            or not all(isinstance(n, int) and not isinstance(n, bool) for n in lines)):
+        return None, f"lines {lines!r} is not [start, end]"
+    a, b = lines
+    text = Path(real).read_text(encoding="utf-8", errors="replace").splitlines()
+    if not (1 <= a <= b <= len(text)):
+        return None, f"lines {a}-{b} are outside {root}/{rel} ({len(text)} lines)"
+    quote = _collapse(cit.get("quote"))
+    if len(quote.replace(" ", "")) < QUOTE_MIN_CHARS:
+        return None, f"quote is shorter than {QUOTE_MIN_CHARS} non-space characters"
+    if quote not in _collapse(" ".join(text[a - 1:b])):
+        return None, f"the quote does not occur in {root}/{rel} lines {a}-{b}"
+    return {"root": root, "path": rel, "lines": [a, b], "quote": quote}, None
+
+
+def _distinct_locations(cits):
+    locs = []
+    for c in cits:
+        for o in locs:
+            if o["root"] == c["root"] and o["path"] == c["path"] \
+                    and not (c["lines"][1] < o["lines"][0] or o["lines"][1] < c["lines"][0]):
+                break
+        else:
+            locs.append(c)
+    return len(locs)
+
+
+def check_rule(cls, cits, roots, lane_name=None):
+    """None when `cls`'s evidence rule holds for the (already verified)
+    citations, else why not."""
+    if cls == "undetermined":
+        return None
+    if cls == "implementation-defect":
+        if any(c["root"] == "impl" and not roots.is_lane_test(c["path"]) for c in cits):
+            return None
+        return "implementation-defect needs a verified impl citation outside every lane test path"
+    if cls == "test-harness-gap":
+        if any(c["root"].startswith("lanes/") for c in cits):
+            return None
+        return "test-harness-gap needs a verified lanes/<runner> citation"
+    if cls == "skip-needs-contract":
+        if any(c["root"] == f"lanes/{lane_name}" for c in cits):
+            return None
+        return "skip-needs-contract needs a verified citation in that lane's own files"
+    if _distinct_locations(cits) >= 2:      # spec-or-contract-defect, contradiction
+        return None
+    return f"{cls} needs two verified citations at different locations"
+
+
+def verify_claim(cls, evidence, roots, lane_name):
+    """(verified citations, failure or None). Every citation must resolve; an
+    unresolved one fails the claim, whatever its class."""
+    cits = []
+    for i, cit in enumerate(evidence, 1):
+        norm, why = verify_citation(cit, roots)
+        if why:
+            return cits, f"citation {i}: {why}"
+        cits.append(norm)
+    return cits, check_rule(cls, cits, roots, lane_name)
+
+
+def verify_document(doc, nonpass, lane_gaps, roots):
+    """The wrapper's verdict on the triager's document (D3)."""
+    expected = {(n["lane"], n["test"]) for n in nonpass}
+    seen, items, notes = set(), [], []
+    for it in doc["items"]:
+        key = (it["lane"], it["test"])
+        if key not in expected:
+            notes.append(f"dropped an item for {it['lane']}/{it['test']}: not a non-pass in findings.json")
+            continue
+        if key in seen:
+            notes.append(f"dropped a repeated item for {it['lane']}/{it['test']}")
+            continue
+        seen.add(key)
+        cits, failure = verify_claim(it["class"], it["evidence"], roots, it["lane"])
+        items.append({"lane": it["lane"], "test": it["test"], "class": it["class"],
+                      "rationale": it["rationale"], "evidence": cits,
+                      "claimed_evidence": it["evidence"],
+                      "verified": failure is None, "failure": failure})
+    untriaged = [{"lane": n["lane"], "test": n["test"], "outcome": n["outcome"],
+                  "reason": n["reason"], "why": "the triager returned no entry for it"}
+                 for n in nonpass if (n["lane"], n["test"]) not in seen]
+    gaps, gseen = [], set()
+    for g in doc["gaps"]:
+        known = lane_gaps.get(g["lane"])
+        if known is None or not (1 <= g["index"] <= len(known)):
+            notes.append(f"dropped a gap verdict for {g['lane']} #{g['index']}: no such gap")
+            continue
+        if (g["lane"], g["index"]) in gseen:
+            notes.append(f"dropped a repeated gap verdict for {g['lane']} #{g['index']}")
+            continue
+        gseen.add((g["lane"], g["index"]))
+        cits, failure = verify_claim("contradiction", g["evidence"], roots, g["lane"])
+        gaps.append({"lane": g["lane"], "index": g["index"], "text": known[g["index"] - 1],
+                     "rationale": g["rationale"], "evidence": cits,
+                     "claimed_evidence": g["evidence"],
+                     "verified": failure is None, "failure": failure})
+    return {"items": items, "gaps": gaps, "untriaged": untriaged, "notes": notes}
+
+
+# ------------------------------------------------------------------- the comment
+def _strip_comments(text):
+    """Every `<!--` removed, to a fixed point: removing one can join its
+    neighbours into another."""
+    text = str(text)
+    while "<!--" in text:
+        text = text.replace("<!--", "")
+    return text
+
+
+def _fence(text, cap=RATIONALE_CAP):
+    """Free text from the triager or a vendor: fenced, each line prefixed `> `,
+    no `<!--`. No line of it can then start at column 0, so it cannot begin an
+    `Ack:` or `Plan:` line, close the fence, or open a marker."""
+    t = _strip_comments(text if text is not None else "")[:cap]
+    t = t.replace("\r\n", "\n").replace("\r", "\n")
+    return "```\n" + "\n".join("> " + l for l in t.split("\n")) + "\n```"
+
+
+_MD = re.compile(r"([\\|\[\]`*_~])")
+
+
+def _cell(text, cap=200):
+    """One line of table text: no newline or control character, no markup, no
+    `<!--`. An identifier that reaches a table cell is still vendor-shaped."""
+    t = _strip_comments(text if text is not None else "")[:cap]
+    t = "".join(" " if (ord(ch) < 32 or ch == "\x7f") else ch for ch in t)
+    t = t.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return _MD.sub(r"\\\1", t)
+
+
+def _link(base_url, repo, sha_for_root, cit):
+    sha = sha_for_root[cit["root"]]
+    a, b = cit["lines"]
+    url = f"{base_url}/{repo}/src/commit/{sha}/{urllib.parse.quote(cit['path'], safe='/')}#L{a}-L{b}"
+    return f"[{_cell(cit['path'])}:{a}-{b}]({url})"
+
+
+def render_comparison(f, good=()):
+    """The `### Lanes compared` section (plan 0143 D2, D3), rendered from the
+    findings document alone: counts and text the document recorded, no model.
+    `good` is the classified items, so a disagreement can point at their rows."""
+    cmp_ = f.get("comparison")
+    if not cmp_:
+        return []
+    runners = list(cmp_["untagged"])
+    rows = {(i["lane"], i["test"]): n for n, i in enumerate(good, 1)}
+    fails = {}
+    for ln in f["lanes"]:
+        for t in ln["tests"]:
+            if t["outcome"] in ("fail", "error"):
+                for c in t.get("covers") or []:
+                    fails.setdefault(c, []).append((ln["runner"], t["id"]))
+    out = ["### Lanes compared", ""]
+    if cmp_["partial"]:
+        out += ["Partial: at least one dispatched lane is not in this meeting.", ""]
+    head = "| item | " + " | ".join(f"{_cell(r)} pass/fail/skip" for r in runners) + " | verdict |"
+    out += [head, "|---|" + "---|" * len(runners) + "---|"]
+    for it in cmp_["items"]:
+        cells = []
+        for r in runners:
+            c = it["lanes"].get(r) or {"pass": 0, "fail": 0, "skip": 0}
+            cells.append(f"{c['pass']}/{c['fail']}/{c['skip']}")
+        verdict = it["verdict"]
+        if verdict == "disagree":
+            refs = sorted({rows[k] for k in fails.get(it["id"], []) if k in rows})
+            if refs:
+                verdict += " (classified " + ", ".join(f"#{n}" for n in refs) + ")"
+        label = _cell(it["id"]) + (" " + _cell(it["text"], 80) if it["text"] else "")
+        out.append(f"| {label} | " + " | ".join(cells) + f" | {verdict} |")
+    out.append("")
+    for r in runners:
+        u = cmp_["untagged"][r]
+        k = {o: sum(1 for t in u if t["outcome"] == o) for o in ("pass", "fail", "error", "skip")}
+        out.append(f"- untagged, `{_cell(r)}`: {len(u)} test(s) — pass {k['pass']}, fail {k['fail']}, "
+                   f"error {k['error']}, skip {k['skip']}")
+    for m in cmp_["lanes_missing"]:
+        who = _cell(m["runner"]) if m["runner"] else "unknown runner"
+        pr = f" (#{m['pr']})" if m["pr"] is not None else ""
+        out.append(f"- missing lane `{who}`{pr}: {_cell(m['reason'], 300)}")
+    out.append("")
+    out += ["Gaps, as each lane wrote them (claims, not matched to items):", ""]
+    for r in runners:
+        g = cmp_["gaps"].get(r)
+        out += [f"`{_cell(r)}`:", _fence("\n".join(g) if g else "(none)" if g == [] else "(unreadable)"), ""]
+    return out
+
+
+def render_comment(ctx, verdict, failure):
+    """The one comment. `verdict` is verify_document's result, or None when the
+    triager failed; every non-pass then reads `not triaged`."""
+    f = ctx["findings"]
+    digest = ctx["digest"]
+    roots_sha = {"impl": ctx["impl_sha"]}
+    for ln in f["lanes"]:
+        roots_sha[f"lanes/{ln['runner']}"] = ln["head_sha"]
+    base = ctx["base_url"]
+    out = [marker_for(digest, failed=bool(failure)), "",
+           f"### Meeting triage — {_cell(ctx['plan_id'])}", "",
+           "This is a report. It starts no fix round and is not a status or a review; "
+           "a class below is the triager's judgment, and a verified citation proves only that "
+           "the cited text exists.", "",
+           f"- implementation: {ctx['repo']}#{f['impl']['pr']} at `{ctx['impl_sha']}`",
+           f"- findings digest: `{digest}`"]
+    for ln in f["lanes"]:
+        out.append(f"- lane `{_cell(ln['runner'])}`: {ctx['repo']}#{ln['pr']} at `{ln['head_sha']}`, "
+                   f"prompt sha256 `{ln['prompt_sha256'] or 'none'}`")
+    out.append(f"- triager: runner `{_cell(ctx['runner'])}`, model `{_cell(ctx['model'] or 'not reported')}`")
+    out.append("")
+
+    good = [i for i in verdict["items"] if i["verified"]] if verdict else []
+    out += render_comparison(f, good)
+
+    if verdict is None:
+        out += ["### Not triaged", "",
+                f"The triager did not produce valid output ({len(ctx['nonpass'])} non-pass(es) "
+                "are untriaged):", "", _fence(failure), ""]
+        for n in ctx["nonpass"]:
+            out.append(f"- `{_cell(n['lane'])}` / {_cell(n['test'])} — {n['outcome']}")
+        return "\n".join(out) + "\n"
+
+    bad = [i for i in verdict["items"] if not i["verified"]]
+    counts = {c: sum(1 for i in good if i["class"] == c) for c in CLASSES}
+    out.append("### Classified (evidence verified)")
+    out.append("")
+    out.append("Counts: " + ", ".join(f"{c} {n}" for c, n in counts.items()))
+    out.append("")
+    if good:
+        out += ["| # | lane | test | class | evidence |", "|---|---|---|---|---|"]
+        for n, i in enumerate(good, 1):
+            ev = " · ".join(_link(base, ctx["repo"], roots_sha, c) for c in i["evidence"]) or "—"
+            out.append(f"| {n} | {_cell(i['lane'])} | {_cell(i['test'])} | {i['class']} | {ev} |")
+        out += ["", "Rationale, as the triager wrote it:", ""]
+        for n, i in enumerate(good, 1):
+            out += [f"{n}.", _fence(i["rationale"]), ""]
+    else:
+        out += ["None.", ""]
+
+    out.append("### Gap contradictions (verified)")
+    out.append("")
+    ggood = [g for g in verdict["gaps"] if g["verified"]]
+    total_gaps = sum(len(g) for g in ctx["lane_gaps"].values() if g is not None)
+    out.append(f"{len(ggood)} of {total_gaps} lane gap(s); the rest are not itemised.")
+    out.append("")
+    for g in ggood:
+        ev = " · ".join(_link(base, ctx["repo"], roots_sha, c) for c in g["evidence"])
+        out += [f"- `{_cell(g['lane'])}` gap {g['index']}: {ev}",
+                "", "  The lane's gap (a claim):", _fence(g["text"]), "  The triager's rationale:",
+                _fence(g["rationale"]), ""]
+
+    out.append("### Evidence did not verify")
+    out.append("")
+    gbad = [g for g in verdict["gaps"] if not g["verified"]]
+    if not (bad or gbad):
+        out += ["None.", ""]
+    for i in bad:
+        out += [f"- `{_cell(i['lane'])}` / {_cell(i['test'])} — claimed `{i['class']}`; "
+                "failed check:", _fence(i["failure"]), "  Its rationale (unverified):",
+                _fence(i["rationale"]), ""]
+    for g in gbad:
+        out += [f"- `{_cell(g['lane'])}` gap {g['index']} — claimed `contradiction`; failed check:",
+                _fence(g["failure"]), "  Its rationale (unverified):", _fence(g["rationale"]), ""]
+
+    out.append("### Not triaged")
+    out.append("")
+    if not verdict["untriaged"]:
+        out += ["None.", ""]
+    for n in verdict["untriaged"]:
+        out += [f"- `{_cell(n['lane'])}` / {_cell(n['test'])} — {n['outcome']}; {n['why']}. "
+                "The lane's reason text (a claim):", _fence(n["reason"] or "(none)", 600), ""]
+    if verdict["notes"]:
+        out += ["### Notes", ""] + [f"- {_cell(n, 300)}" for n in verdict["notes"]] + [""]
+    return "\n".join(out) + "\n"
+
+
+def assert_body_safe(body, digest, orch, failed=False):
+    """Refuse a body that could start a fix round or be read as a marker. The
+    orchestrator's own `_ACK_RE` is imported, never restated."""
+    own = marker_for(digest, failed=failed)
+    if orch._ACK_RE.search(body):
+        raise Refuse("the comment carries an `Ack: #n` line — it would consume an owner instruction")
+    if re.search(r"^Plan:", body, re.M):
+        raise Refuse("the comment carries a `Plan:` line — it would read as a plan marker")
+    if body.split("\n", 1)[0] != own or len(re.findall(r"<!--\s*eunomia:", body)) != 1:
+        raise Refuse("the comment carries an eunomia marker other than its own")
+
+
+# --------------------------------------------------------------------- record
+def _write_json(path, obj):
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _spawn_env():
+    return {k: os.environ[k] for k in TRIAGE_ENV if k in os.environ}
+
+
+def _run_triager(orch, prompt, top, log):
+    """(document or None, failure or None, model, rc). One spawn, no retry."""
+    adapter = lane.build_adapters(orch)["sub-opus"]
+    exe = shutil.which(TRIAGE_ARGV[0], path=os.environ.get("PATH", os.defpath))
+    if not exe:
+        raise Refuse(f"{TRIAGE_ARGV[0]!r} is not on PATH on this host — refusing to spawn")
+    argv = (exe,) + TRIAGE_ARGV[1:]
+    log.note("spawn", argv=" ".join(argv), cwd=str(top))
+    rc, timed_out, stdout = lane.spawn_lane(argv, top, _spawn_env(), prompt.encode("utf-8"),
+                                            timeout=TRIAGE_TIMEOUT_SECONDS)
+    clean, shapes = orch.redact_transcript(stdout)
+    log.note("spawn-exit", rc=rc, timed_out=timed_out, shapes=",".join(shapes) or "-")
+    try:
+        _usage, model = adapter["usage"](stdout)
+    except Exception:
+        model = None
+    if timed_out:
+        return None, "the triager timed out and was killed", model, rc
+    doc, _ = adapter["parse"](stdout, None)
+    if rc != 0 or (doc is None and adapter["is_error"](stdout)):
+        quota = adapter["quota"](rc, stdout, None)
+        tail = orch.redact_transcript(clean.strip()[-200:])[0]
+        return None, (f"the triager hit a usage limit: {quota}" if quota else
+                      f"the triager stopped on an error (exit {rc}): {tail}"), model, rc
+    if doc is None:
+        return None, "the triager's output did not parse into a JSON document", model, rc
+    try:
+        schema = json.loads(TRIAGE_SCHEMA_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise Refuse(f"{TRIAGE_SCHEMA_PATH} is unreadable ({e.__class__.__name__})")
+    errors = lane.validate_schema(doc, schema)
+    if errors:
+        return None, f"the triager's document failed {TRIAGE_SCHEMA_PATH.name}: {errors[:3]}", model, rc
+    return doc, None, model, rc
+
+
+def run(repo, plan_id, impl_sha, dry_run=False, no_post=False, orch_mod=None):
+    orch = orch_mod or lane._orchestrator_module()
+    log = TriageLog(plan_id, orch)
+    top = None
+    refusal = (Refuse, orch.Stop, lane.Stop, RuntimeError, ValueError, OSError,
+               subprocess.SubprocessError)
+    try:
+        log.note("gate-start", repo=repo, plan=plan_id, sha=impl_sha)
+        meet_dir = lib.work_root() / "meetings" / plan_id / impl_sha[:12]
+        findings, raw = gate_findings(repo, plan_id, impl_sha, meet_dir)
+        digest = _digest(raw)
+        log.note("gate-findings", digest=digest, sha=impl_sha)
+
+        store = lib.ensure_store(repo)
+        _ensure_commit(repo, store, impl_sha, "implementation head")
+        zone = gate_zone(repo, plan_id, orch, store)
+        log.note("gate-zone", zone=zone)
+        runner = gate_mediator(repo)
+        log.note("gate-mediator", runner=runner)
+
+        nonpass = nonpass_tests(findings)
+        triage_path = meet_dir / "triage.json"
+        if not nonpass:
+            log.note("nothing-to-triage", items=0)
+            if dry_run:
+                print("nothing to triage: every test passed")
+                return 0
+            _write_json(triage_path, {
+                "schema": TRIAGE_SCHEMA_NAME, "findings_digest": digest, "repo": repo,
+                "plan": plan_id, "impl_sha": impl_sha, "runner": runner, "model": None,
+                "prompt_sha256": None, "raw": None, "failure": None, "items": [], "gaps": [],
+                "untriaged": [], "notes": [], "posted_comment_id": None,
+                "lanes_not_run": [ln["runner"] for ln in findings["lanes"]
+                                  if ln["run"]["outcome"] != "ran"] + [
+                                      f"pr {n['pr']}" for n in findings["not_run"]]})
+            print("nothing to triage: every test passed")
+            return 0
+
+        prior = None
+        try:
+            prior = json.loads(triage_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
+        if not (isinstance(prior, dict) and prior.get("findings_digest") == digest):
+            prior = None
+        # A success marker means done; a failure marker does not (§3: a person
+        # re-runs a failed triage by hand, for the SAME findings digest, and
+        # that re-run must actually spawn rather than exit 0 as a no-op).
+        if prior and isinstance(prior.get("posted_comment_id"), int) and not prior.get("failure"):
+            log.note("already-done", digest=digest, comment=prior["posted_comment_id"])
+            print(f"already posted: comment {prior['posted_comment_id']}")
+            return 0
+
+        forge = fleetforge.Forge(orch._forgejo_base_url(), orch._implbot_token(),
+                                 timeout=orch.forge_timeout())
+        pr = findings["impl"]["pr"]
+        comments = orch.read_thread(repo, pr, forge=forge, mod=fleetforge)
+        if comments is None:
+            raise Refuse(f"the thread of {repo}#{pr} could not be read in full — a truncated "
+                         "read is never taken as \"no comment\"")
+        authors = lib.agent_roles()["author"].logins
+        ok_marker = marker_for(digest, failed=False)
+        for c in comments:
+            if _login(c) in authors and ok_marker in (c.get("body") or "").split("\n"):
+                log.note("already-done", digest=digest, comment=c.get("id"))
+                print(f"already posted: comment {c.get('id')}")
+                return 0
+
+        lane_gaps = {}
+        for ln in findings["lanes"]:
+            if not _NAME_RE.match(ln["runner"]) or ln["runner"] in lane_gaps:
+                raise Refuse(f"lane runner name {ln['runner']!r} is unusable as a directory or repeats")
+            status, pull = forge.get_pull(repo, ln["pr"])
+            lane_gaps[ln["runner"]] = (parse_gaps(pull.get("body"))
+                                       if status == 200 and isinstance(pull, dict) else None)
+
+        top, omitted, unavailable = build_directory(repo, findings, raw, impl_sha, nonpass,
+                                                    lane_gaps, store)
+        prompt = build_prompt(plan_id, impl_sha, nonpass, lane_gaps, omitted, unavailable)
+        prompt_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+        (meet_dir / "prompt.txt").write_text(prompt, encoding="utf-8")
+        log.note("prompt", bytes=len(prompt.encode("utf-8")), sha256=prompt_sha,
+                 items=len(nonpass), omitted=len(omitted))
+        if dry_run:
+            print(f"prompt bytes: {len(prompt.encode('utf-8'))}")
+            print(f"prompt sha256: {prompt_sha}")
+            print(f"non-pass tests: {len(nonpass)}")
+            print(f"directory: {top}")
+            print("argv: " + " ".join(TRIAGE_ARGV))
+            return 0
+
+        if prior and prior.get("raw") is not None:
+            # The triager SUCCEEDED for this digest and only the POST failed
+            # (or --no-post held it): post what it found, without re-spending.
+            # NEVER reused when the triager itself failed (prior["failure"]
+            # set, prior["raw"] None) — that must re-spawn on this call, or a
+            # transient timeout would be stuck "not triaged" forever behind a
+            # marker gate 6 no longer treats as done.
+            doc, failure = prior.get("raw"), prior.get("failure")
+            model = prior.get("model")
+            prompt_sha = prior.get("prompt_sha256") or prompt_sha
+            log.note("reuse", digest=digest)
+        else:
+            doc, failure, model, rc = _run_triager(orch, prompt, top, log)
+        roots = Roots(top, findings)
+        verdict = verify_document(doc, nonpass, lane_gaps, roots) if doc is not None else None
+        ctx = {"repo": repo, "plan_id": plan_id, "impl_sha": impl_sha, "findings": findings,
+               "digest": digest, "runner": runner, "model": model, "nonpass": nonpass,
+               "lane_gaps": lane_gaps, "base_url": orch._forgejo_base_url()}
+        record = {"schema": TRIAGE_SCHEMA_NAME, "findings_digest": digest, "repo": repo,
+                  "plan": plan_id, "impl_sha": impl_sha, "runner": runner, "model": model,
+                  "prompt_sha256": prompt_sha, "raw": doc, "failure": failure,
+                  "items": verdict["items"] if verdict else [],
+                  "gaps": verdict["gaps"] if verdict else [],
+                  "untriaged": verdict["untriaged"] if verdict else [],
+                  "notes": verdict["notes"] if verdict else [], "posted_comment_id": None}
+        _write_json(triage_path, record)
+        body = render_comment(ctx, verdict, failure)
+        if len(body) > COMMENT_CAP:
+            raise Refuse(f"the comment is {len(body)} characters, over the {COMMENT_CAP} cap")
+        assert_body_safe(body, digest, orch, failed=bool(failure))
+        ok = verdict and [i for i in verdict["items"] if i["verified"]]
+        log.note("verified", items=len(nonpass), classified=len(ok or []),
+                 unverified=len([i for i in verdict["items"] if not i["verified"]]) if verdict else 0,
+                 untriaged=len(verdict["untriaged"]) if verdict else len(nonpass))
+        code = 3 if failure else 0
+        if no_post:
+            print(body)
+            return code
+        status, comment = forge.create_issue_comment(repo, pr, body)
+        cid = comment.get("id") if isinstance(comment, dict) else None
+        if status not in (200, 201) or not isinstance(cid, int):
+            raise Refuse(f"posting the comment failed (HTTP {status}); triage.json holds the result "
+                         "and a rerun will post it without spawning the triager again")
+        record["posted_comment_id"] = cid
+        _write_json(triage_path, record)
+        log.note("posted", comment=cid, exit=code)
+        print(f"comment: {repo}#{pr} {cid}")
+        return code
+    except refusal as e:
+        log.note("refused", reason=str(e))
+        orch.notify(f"meeting triage refused: {plan_id}", str(e))
+        print(f"fleet-triage: refused: {e}", file=sys.stderr)
+        return 1
+    finally:
+        if top is not None:
+            _rmtree_force(top)
+        log.close()
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="fleet-triage")
+    ap.add_argument("repo")
+    ap.add_argument("plan_id")
+    ap.add_argument("--impl-sha", required=True)
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--no-post", action="store_true")
+    args = ap.parse_args(argv)
+    if not _NAME_RE.match(args.plan_id):
+        print(f"fleet-triage: {args.plan_id!r} is not a plan id", file=sys.stderr)
+        return 2
+    if not _SHA_RE.match(args.impl_sha):
+        print(f"fleet-triage: --impl-sha must be a full 40-hex sha, got {args.impl_sha!r}",
+              file=sys.stderr)
+        return 2
+    try:
+        lib.repo_slug(args.repo)
+    except ValueError:
+        print(f"fleet-triage: {args.repo!r} is not owner/repo", file=sys.stderr)
+        return 2
+    return run(args.repo, args.plan_id, args.impl_sha, dry_run=args.dry_run,
+               no_post=args.no_post)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
