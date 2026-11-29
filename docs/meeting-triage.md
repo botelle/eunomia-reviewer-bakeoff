@@ -62,7 +62,11 @@ In order. Every refusal is logged, paged once, spawns nothing and posts nothing.
    code through the implementer. Read confinement is measured per CLI, and
    widening the table needs an ADR and a measurement, not a table edit.
 5. **Nothing to triage.** Every test passed: a zero-item `triage.json`, no
-   spawn, no comment, exit 0. A skip is not a pass, so a skipped test is triaged.
+   spawn, no comment ON THE IMPLEMENTATION PR, exit 0. A skip is not a pass,
+   so a skipped test is triaged. This is still the all-pass case "What
+   happens to the lane" below describes: an open, marked defect issue still
+   gets its one "no defect" notice comment, because an all-pass meeting is
+   the strongest form of "no lane kept for a defect."
 6. **Already done.** `triage.json` for this findings digest (the sha256 of
    `findings.json`'s bytes) holds a posted comment id AND no recorded failure,
    or the thread already holds a comment by the author role carrying this
@@ -169,7 +173,7 @@ Each class has an evidence rule:
 | class | needs |
 |---|---|
 | `implementation-defect` | a verified `impl` citation outside every lane test path |
-| `test-harness-gap` | a verified `lanes/…` citation |
+| `test-harness-gap` | a verified citation into that test's OWN `lanes/<runner>/` — never another lane's |
 | `spec-or-contract-defect`, gap `contradiction` | two verified citations at different locations |
 | `skip-needs-contract` | a verified citation in that lane's own files |
 | `undetermined` | none |
@@ -219,3 +223,90 @@ starts a fix round: a fix round starts only from an owner instruction.
 Structured fields (the sha, the findings digest, the prompt sha256) are written to
 the run log verbatim, checked for shape rather than redacted. Only the triager's
 free-text stdout passes through `redact_transcript`.
+
+## What happens to the lane
+
+*Plan `plans/0176-a-triaged-lane-is-closed-or-kept.md`.* After the comment above
+is decided (whether or not it posts), every lane PR named in the findings
+document gets one disposition, judged only by the non-pass tests `findings.json`
+records for it, each matched to a verified, classified item in THIS run's
+document:
+
+| the lane's non-pass tests | disposition |
+|---|---|
+| none: every test passed | nothing (but see "No defect, no non-pass" below) |
+| every one verified `test-harness-gap` | **close** the lane PR |
+| any verified `implementation-defect` or `spec-or-contract-defect` | **keep** it open; one issue per plan |
+| otherwise, any verified `skip-needs-contract` | **keep** it open; one lane comment naming the contract it needs |
+| otherwise (`undetermined`, unverified, untriaged, or the triager itself failed) | **keep** it open; page once |
+
+A non-pass the triager never answered (it is in the verified document's
+`untriaged`) or whose item failed verification counts as `undetermined` for this
+table, whatever class it was claimed under — a lane is closed only when EVERY
+one of its non-pass tests is a verified `test-harness-gap`, and that citation
+must be into THAT test's own `lanes/<runner>/`: a citation into a different
+lane's directory proves that other lane's gap, never this one's.
+
+Before acting, the rule re-reads the lane PR: it acts only when the PR is open
+and its current head still equals the `head_sha` findings.json recorded for it.
+A moved head, or one that is already closed, is a genuine, permanent skip for
+this lane head — logged, never re-closed, never re-commented, never paged (a
+later meeting at the lane's new state judges it afresh). A lane the gate could
+not even read is a DIFFERENT case: it is paged once per (lane, digest), exactly
+like a failed write, and tried again on the next run — an unreadable
+prerequisite must reach the owner, never only the log. Either way, a lane the
+gate turned away this run never appears in the defect issue's body or on the
+undetermined page for this run: its disposition no longer applies here, and a
+stale re-render would re-PATCH the issue forever over a lane that moved on.
+
+**Closing.** The comment posted on the lane PR — before the close, never after —
+names the triage comment, the implementation sha, the lane head, and each
+failing test's class and rationale, and carries
+`<!-- eunomia:lane-closed plan=<plan> head=<lane head sha> -->`. A later run
+checks the lane's own thread for that exact marker before closing it again. A
+match that also carries the CURRENT run's own triage-comment url is this
+digest's own in-flight post — recovered, never duplicated, and the close
+still follows. A match that does not is a DIFFERENT digest's closing comment:
+the fleet closed this lane at this head before and a person has since reopened
+it, and the rule leaves it alone until the head moves. Telling these two apart
+by the comment_url, not merely by the marker's presence, is what stops a
+comment that landed but whose POST reported failure (D2a's measured shape)
+from reading as a person's reopen and permanently dropping the close that was
+never actually performed. `fleetforge` gains no verb for this — the PATCH
+goes straight through its transport, the same way `bin/fleet-rebase`'s
+`_close_relanded` closes a re-landed pull request.
+
+**A defect.** One issue per `(repo, plan)`, titled `lane tests for <plan> found
+a defect`, marked `Lane-defects-for: <plan>` in its body, found by listing the
+repository's issues (also through `fleetforge`'s transport, not a verb) rather
+than trusted to `triage.json`, which a later lane's digest overwrites. Its body
+is rebuilt from scratch each run, from every lane this run's document keeps for
+a defect (never one the gate turned away) — never accumulated across meetings.
+When the issue the lookup finds is closed and this run still keeps a lane for a
+defect, the edit reopens it: a defect silently re-filed onto a closed issue
+would never reach the owner's open-issues view. A later meeting with no defect
+lane leaves the issue open (or closed, if the owner closed it) and adds one
+comment saying so — this is the one case that fires even when every lane
+passed, because an all-pass meeting is the strongest form of "no lane kept for
+a defect"; there, the comment names the findings digest rather than a triage
+comment, since an all-pass meeting posts none. Closing the issue is always the
+owner's call. Each defect lane also gets one short comment linking the issue.
+
+**A write that fails.** Each step (a lane comment, the close, the issue
+lookup, create or edit) is retried up to three times, 2s then 8s apart, within
+the run, EXCEPT a comment post: because a POST is not idempotent and can
+report failure for a write that landed, every attempt — including the first —
+first checks the target thread for a comment that already carries this exact
+post's own marker (the triage comment's url, or the all-pass notice's own
+wording), and recovers it instead of ever sending a second one. A step still
+pending (or a lookup or read that never completed) after the in-run retries
+pages once, naming the lane, the step, and the exact
+`fleet-triage <repo> <plan> --impl-sha <sha>` to retry it by hand, and whether
+that rerun replays pending disposition steps or re-spawns the triager — there
+is no automatic second triage of the same digest, and `--dry-run` or
+`--no-post` send nothing even when a digest is already fully posted and only
+a disposition step is still pending from an earlier run. The decision and
+every step's pending state are written to `triage.json` before the triage
+comment is even attempted, so a POST that reports failure but actually landed
+is recovered by the next run's thread-marker check, which runs the pending
+steps before returning "already posted".

@@ -1,6 +1,6 @@
 ---
 id: 0176-a-triaged-lane-is-closed-or-kept
-status: ready
+status: done
 repo: operator/eunomia
 zone: public
 tier: 2

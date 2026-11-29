@@ -148,32 +148,120 @@ class World:
         self.next_id = 100
         self.meet_dir = tmp_path / "work" / "meetings" / PLAN / self.impl_sha[:12]
         self.capture = tmp_path / "capture.jsonl"
+
+        # ------------------------------------------- lane disposition (plan 0176)
+        self.lane_pull_status = 200
+        self.lane_state = "open"
+        self.lane_merged = False
+        self.lane_head_live = self.lane_sha
+        self.lane_close_status = 200
+        self.lane_patches = []
+        self.lane_comments = []
+        self.lane_comment_status = 200
+        self.issues = []
+        self.issue_creates = []
+        self.issue_edits = []
+        self.issue_comments = {}
+        self.next_issue_id = 2000
+        self.issue_list_status = 200
+        self.issue_create_status = 201
+        self.issue_edit_status = 200
+        self.post_lie = False
         self.claude_cfg = tmp_path / "claude.json"
         self.spawn_count_path = self.capture
 
     # ------------------------------------------------------------ the forge
+    def _page(self, items, page, limit):
+        return 200, items[(page - 1) * limit: page * limit]
+
+    def _post_comment(self, items, raw, status=201):
+        if status != 201:
+            return status, {"message": "boom"}
+        self.next_id += 1
+        body = json.loads(raw)["body"]
+        login = sorted(lane_mod.lib.agent_roles()["author"].logins)[0]
+        c = {"id": self.next_id, "body": body, "user": {"login": login, "id": 1}}
+        items.append(c)
+        return 201, c
+
     def route(self, method, path, raw):
         self.requests.append((method, path))
         base = f"/api/v1/repos/{REPO}"
         p = path.split("?")[0]
+        q = dict(kv.split("=", 1) for kv in path.split("?", 1)[1].split("&")) if "?" in path else {}
+        page, limit = int(q.get("page", 1)), int(q.get("limit", 50))
+
         if method == "GET" and p == f"{base}/pulls/{LANE_PR}":
-            return 200, {"number": LANE_PR, "body": self.lane_body}
+            if self.lane_pull_status != 200:
+                return self.lane_pull_status, {"message": "boom"}
+            return 200, {"number": LANE_PR, "body": self.lane_body, "state": self.lane_state,
+                        "merged": self.lane_merged, "head": {"sha": self.lane_head_live}}
+        if method == "PATCH" and p == f"{base}/pulls/{LANE_PR}":
+            self.lane_patches.append(json.loads(raw))
+            if self.lane_close_status != 200:
+                return self.lane_close_status, {"message": "boom"}
+            self.lane_state = "closed"
+            return 200, {"number": LANE_PR, "state": "closed"}
         if method == "GET" and p == f"{base}/issues/{IMPL_PR}/comments":
             if self.comment_status != 200:
                 return self.comment_status, {"message": "boom"}
-            q = dict(kv.split("=", 1) for kv in path.split("?", 1)[1].split("&")) if "?" in path else {}
-            page, limit = int(q.get("page", 1)), int(q.get("limit", 50))
-            return 200, self.comments[(page - 1) * limit: page * limit]
+            return self._page(self.comments, page, limit)
         if method == "POST" and p == f"{base}/issues/{IMPL_PR}/comments":
-            if self.post_status != 201:
-                return self.post_status, {"message": "boom"}
-            self.next_id += 1
-            body = json.loads(raw)["body"]
+            if self.post_lie:
+                # The write lands server-side, but the response the caller
+                # sees reports failure — D2a's "POST reports failure but the
+                # comment exists".
+                self.next_id += 1
+                login = sorted(lane_mod.lib.agent_roles()["author"].logins)[0]
+                c = {"id": self.next_id, "body": json.loads(raw)["body"],
+                     "user": {"login": login, "id": 1}}
+                self.comments.append(c)
+                return 500, {"message": "boom-but-written"}
+            status, obj = self._post_comment(self.comments, raw, self.post_status)
+            if status == 201:
+                self.posted.append(obj)
+            return status, obj
+        if method == "GET" and p == f"{base}/issues/{LANE_PR}/comments":
+            if self.lane_comment_status != 200:
+                return self.lane_comment_status, {"message": "boom"}
+            return self._page(self.lane_comments, page, limit)
+        if method == "POST" and p == f"{base}/issues/{LANE_PR}/comments":
+            return self._post_comment(self.lane_comments, raw)
+        if method == "GET" and p == f"{base}/issues":
+            if self.issue_list_status != 200:
+                return self.issue_list_status, {"message": "boom"}
+            return self._page(self.issues, page, limit)
+        if method == "POST" and p == f"{base}/issues":
+            if self.issue_create_status != 201:
+                return self.issue_create_status, {"message": "boom"}
+            self.next_issue_id += 1
+            obj = json.loads(raw)
             login = sorted(lane_mod.lib.agent_roles()["author"].logins)[0]
-            c = {"id": self.next_id, "body": body, "user": {"login": login, "id": 1}}
-            self.comments.append(c)
-            self.posted.append(c)
-            return 201, c
+            it = {"number": self.next_issue_id, "title": obj.get("title"), "body": obj.get("body"),
+                 "state": "open", "user": {"login": login, "id": 1}}
+            self.issues.append(it)
+            self.issue_creates.append(it)
+            return 201, it
+        m = re.match(rf"^{re.escape(base)}/issues/(\d+)$", p)
+        if method == "PATCH" and m:
+            if self.issue_edit_status != 200:
+                return self.issue_edit_status, {"message": "boom"}
+            it = next((x for x in self.issues if x["number"] == int(m.group(1))), None)
+            if it is None:
+                return 404, {"message": "not found"}
+            payload = json.loads(raw)
+            it["body"] = payload.get("body", it["body"])
+            it["state"] = payload.get("state", it["state"])
+            self.issue_edits.append(it)
+            return 200, it
+        m = re.match(rf"^{re.escape(base)}/issues/(\d+)/comments$", p)
+        if m:
+            n = int(m.group(1))
+            items = self.issue_comments.setdefault(n, [])
+            if method == "GET":
+                return self._page(items, page, limit)
+            if method == "POST":
+                return self._post_comment(items, raw)
         return 404, {"message": "not found"}
 
     # ------------------------------------------------------------- findings
@@ -389,8 +477,12 @@ def assert_no_status_or_review(w):
         assert "/reviews" not in path, path
         assert (method, re.sub(r"/\d+", "/N", path.split("?")[0])) in {
             ("GET", f"/api/v1/repos/{REPO}/pulls/N"),
+            ("PATCH", f"/api/v1/repos/{REPO}/pulls/N"),
             ("GET", f"/api/v1/repos/{REPO}/issues/N/comments"),
-            ("POST", f"/api/v1/repos/{REPO}/issues/N/comments")}, (method, path)
+            ("POST", f"/api/v1/repos/{REPO}/issues/N/comments"),
+            ("GET", f"/api/v1/repos/{REPO}/issues"),
+            ("POST", f"/api/v1/repos/{REPO}/issues"),
+            ("PATCH", f"/api/v1/repos/{REPO}/issues/N")}, (method, path)
 
 
 def refused(w, capsys, needle=None):
@@ -774,6 +866,15 @@ def test_a_harness_gap_on_code_only_evidence_does_not_verify(roots):
     assert "lanes/<runner>" in _ok("test-harness-gap", [GOOD_IMPL], roots)
 
 
+def test_a_harness_gap_citing_a_different_lanes_files_does_not_verify(roots):
+    """A citation into another lane's directory proves THAT lane's gap, not
+    this one's — accepting it would be enough to close a lane whose own
+    failing test was never actually read."""
+    other_lane = C("lanes/sub-opus", "tests/lane/test_x.py", [9, 9], "assert len(settlement.calls) == 2")
+    assert "lanes/<runner>" in _ok("test-harness-gap", [other_lane], roots, lane="sub-codex")
+    assert _ok("test-harness-gap", [other_lane], roots, lane="sub-opus") is None
+
+
 def test_a_skip_needs_contract_with_no_lane_citation_does_not_verify(roots):
     assert "lane's own files" in _ok("skip-needs-contract", [GOOD_IMPL], roots)
 
@@ -1094,7 +1195,16 @@ def test_the_program_holds_no_status_review_or_pull_verb():
                    "--allowedTools\"", "\"Bash\""):
         assert banned not in text, banned
     verbs = set(re.findall(r"\bforge\.(\w+)\(", text))
-    assert verbs == {"get_pull", "create_issue_comment"}, verbs
+    # `_request` is the lane close (D2) and the issue list/create/edit (D3) —
+    # `fleetforge` holds no verb for any of the three (D2/D3's own boundary:
+    # "fleetforge gains no verb"), so these go through its transport directly,
+    # the same way `bin/fleet-rebase`'s `_close_relanded` closes a pull
+    # request (plan 0129).
+    assert verbs == {"get_pull", "create_issue_comment", "_request"}, verbs
+    # `list_issue_comments` is passed by reference to `fleetforge.paged`, never
+    # called as `forge.list_issue_comments(` directly, so the regex above does
+    # not see it; assert it by name instead.
+    assert "forge.list_issue_comments" in text
 
 
 def test_the_program_writes_no_fleet_db_table_or_event():
@@ -1138,6 +1248,935 @@ def test_a_structured_value_of_the_wrong_shape_is_written_as_invalid(tmp_path, m
     log.close()
     text = (tmp_path / "logs" / "triage--p.log").read_text()
     assert "sha=invalid" in text and "digest=invalid" in text
+
+
+# ============================================================ lane disposition (plan 0176)
+def _harness_gap_doc(world):
+    return {
+        "items": [
+            {"lane": "sub-opus", "test": "tests/lane/test_x.py::test_fail", "class": "test-harness-gap",
+             "evidence": [world.cite("lanes/sub-opus", "tests/lane/test_x.py", "settlement.calls")],
+             "rationale": "the harness asserts a count the contract never promised"},
+            {"lane": "sub-opus", "test": "tests/lane/test_x.py::test_skip", "class": "test-harness-gap",
+             "evidence": [world.cite("lanes/sub-opus", "tests/lane/test_x.py", "pytest.skip")],
+             "rationale": "the skip condition is a fixture gap"}],
+        "gaps": []}
+
+
+def test_every_nonpass_test_harness_gap_closes_the_lane(world):
+    world.set_claude(_harness_gap_doc(world))
+    world.write_findings()
+    assert triage(world) == 0
+    assert world.lane_patches == [{"state": "closed"}]
+    assert len(world.lane_comments) == 1
+    marker = mod.lane_closed_marker(PLAN, world.lane_sha)
+    assert marker in world.lane_comments[0]["body"].split("\n")
+    assert "Reopen this pull request" in world.lane_comments[0]["body"]
+    rec = json.loads((world.meet_dir / "triage.json").read_text())
+    d = rec["dispositions"][0]
+    assert d["action"] == "close" and d["closed"] is True and d["pending"] == []
+    assert d["pr"] == LANE_PR
+
+
+def test_an_implementation_defect_keeps_the_lane_open_and_files_one_issue(world):
+    world.write_findings()        # default good_doc(): test_fail -> implementation-defect
+    assert triage(world) == 0
+    assert world.lane_patches == []
+    assert len(world.issue_creates) == 1
+    issue = world.issue_creates[0]
+    assert f"{mod.DEFECT_ISSUE_MARKER}{PLAN}" in issue["body"].split("\n")
+    assert len(world.lane_comments) == 1
+    assert f"{REPO}#{issue['number']}" in world.lane_comments[0]["body"]
+
+    # same digest, second run: the already-done path performs only pending
+    # work, and nothing is pending — no second issue, no second lane comment.
+    assert triage(world) == 0
+    assert len(world.issue_creates) == 1 and len(world.lane_comments) == 1
+
+    # a new digest for the same plan, still a defect: edits the SAME issue.
+    doc2 = world.findings()
+    doc2["generated_at"] = "2026-09-29T02:00:00Z"
+    world.write_findings(doc2)
+    assert triage(world) == 0
+    assert len(world.issue_creates) == 1 and len(world.issue_edits) == 1
+    assert world.issue_edits[0]["number"] == issue["number"]
+
+
+def test_verified_skip_needs_contract_with_nothing_worse_comments_without_closing_or_paging(world):
+    doc = {
+        "items": [
+            {"lane": "sub-opus", "test": "tests/lane/test_x.py::test_fail", "class": "test-harness-gap",
+             "evidence": [world.cite("lanes/sub-opus", "tests/lane/test_x.py", "settlement.calls")],
+             "rationale": "a harness-only gap"},
+            {"lane": "sub-opus", "test": "tests/lane/test_x.py::test_skip", "class": "skip-needs-contract",
+             "evidence": [world.cite("lanes/sub-opus", "tests/lane/test_x.py", "pytest.skip")],
+             "rationale": "the contract does not say how many settlements"}],
+        "gaps": []}
+    world.set_claude(doc)
+    world.write_findings()
+    assert triage(world) == 0
+    assert world.lane_patches == []
+    assert world.issue_creates == []
+    assert len(world.pages) == 0
+    assert len(world.lane_comments) == 1
+    assert "contract decision" in world.lane_comments[0]["body"]
+    rec = json.loads((world.meet_dir / "triage.json").read_text())
+    assert rec["dispositions"][0]["action"] == "contract"
+
+
+def test_a_triager_failure_pages_once_and_comments_the_lane_without_closing_or_filing(world):
+    world.write_findings()
+    world.set_claude(rc=1, stdout="boom: the triager crashed\n")
+    assert triage(world) == 3
+    assert world.lane_patches == [] and world.issue_creates == []
+    assert len(world.lane_comments) == 1
+    assert len(world.pages) == 1
+    assert "undetermined" in world.pages[0][0]
+    rec = json.loads((world.meet_dir / "triage.json").read_text())
+    assert rec["dispositions"][0]["action"] == "undetermined"
+
+
+def test_an_already_closed_lane_pr_gets_no_comment_or_close(world):
+    world.set_claude(_harness_gap_doc(world))
+    world.lane_state = "closed"
+    world.write_findings()
+    assert triage(world) == 0
+    assert world.lane_patches == [] and world.lane_comments == []
+
+
+def test_a_lane_whose_head_moved_is_skipped_and_logged(world):
+    world.set_claude(_harness_gap_doc(world))
+    world.lane_head_live = "e" * 40
+    world.write_findings()
+    assert triage(world) == 0
+    assert world.lane_patches == [] and world.lane_comments == []
+    log = (Path(os.environ["FLEET_WORK_ROOT"]) / "logs" / f"triage--{PLAN}.log").read_text()
+    assert "lane-skip" in log and "moved" in log
+
+
+def test_a_reopened_lane_is_not_reclosed_at_the_same_head(world):
+    world.set_claude(_harness_gap_doc(world))
+    world.write_findings()
+    assert triage(world) == 0
+    assert world.lane_patches == [{"state": "closed"}]
+    world.lane_state = "open"            # the owner reopens it
+
+    doc2 = world.findings()
+    doc2["generated_at"] = "2026-09-29T04:00:00Z"
+    world.write_findings(doc2)
+    world.set_claude(_harness_gap_doc(world))
+    assert triage(world) == 0
+    assert world.lane_patches == [{"state": "closed"}], "must not re-close at the same head"
+    assert len(world.lane_comments) == 1, "no second closing comment at the same head"
+
+
+def test_a_close_left_pending_by_a_superseded_digest_is_retried_not_mistaken_for_a_reopen(world):
+    """Finding (PR #1334 round 3): the closing comment lands, but the close
+    PATCH itself fails every retry; before anyone runs the paged retry
+    command, a NEW digest at the SAME implementation head supersedes
+    `triage.json`. The lane was never actually closed — it has sat open the
+    whole time — so the new digest's own disposition must retry the close
+    directly, never read the old, still-pending comment as evidence of a
+    human's reopen."""
+    world.set_claude(_harness_gap_doc(world))
+    world.lane_close_status = 500
+    world.write_findings()
+    assert triage(world) == 0
+    assert len(world.lane_patches) == 3, "the close PATCH is retried 3x within the run"
+    assert world.lane_state == "open", "every PATCH failed — the lane was never actually closed"
+    assert len(world.lane_comments) == 1
+
+    world.lane_close_status = 200
+    doc2 = world.findings()
+    doc2["generated_at"] = "2026-09-29T04:30:00Z"
+    world.write_findings(doc2)
+    world.set_claude(_harness_gap_doc(world))
+    assert triage(world) == 0
+    assert world.lane_state == "closed", "the new digest must retry the close, not skip it"
+    assert len(world.lane_patches) == 4
+    assert len(world.lane_comments) == 1, "no second closing comment"
+
+
+def test_a_close_left_pending_by_a_DIFFERENT_implementation_head_is_also_retried(world):
+    """Finding (PR #1334 round 3): the narrower fix above only reads the
+    CURRENT implementation head's own `triage.json`, which a NEW digest at a
+    DIFFERENT implementation head (the far more common case — a new push to
+    the implementation PR, not a re-run of the same meeting) never shares.
+    Without scanning every implementation head's record for this plan, the
+    stale marker is misread as a human's reopen FOREVER, because every new
+    push starts a brand new, empty `meetings/<plan>/<impl12>/` directory."""
+    login = sorted(lane_mod.lib.agent_roles()["author"].logins)[0]
+    other_meet_dir = Path(os.environ["FLEET_WORK_ROOT"]) / "meetings" / PLAN / ("a" * 12)
+    other_meet_dir.mkdir(parents=True)
+    stale = {"dispositions": [
+        {"pr": LANE_PR, "lane_head": world.lane_sha, "runner": "sub-opus", "action": "close",
+         "tests": [{"test": "t::a", "class": "test-harness-gap", "rationale": "r"}],
+         "comment_id": 999, "closed": False, "issue": None, "pending": ["close"],
+         "paged": [], "skip": False}]}
+    (other_meet_dir / "triage.json").write_text(json.dumps(stale))
+    marker_body = (mod.lane_closed_marker(PLAN, world.lane_sha)
+                  + "\n\nClosing: meeting triage found a test-harness-gap.\n\n"
+                  "Reopen this pull request to bring it back.")
+    world.lane_comments.append({"id": 999, "body": marker_body, "user": {"login": login, "id": 1}})
+
+    world.set_claude(_harness_gap_doc(world))
+    world.write_findings()
+    assert triage(world) == 0
+    assert world.lane_state == "closed", "a DIFFERENT implementation head's pending close is retried too"
+    assert world.lane_patches == [{"state": "closed"}]
+    assert len(world.lane_comments) == 1, "no second closing comment"
+
+
+def test_a_refused_lane_with_no_tests_pages_as_undetermined_not_as_all_passed(world):
+    """Finding (PR #1334 round 3): a lane that refused, timed out or failed
+    to collect contributes zero entries to `nonpass_tests` — the same shape
+    as "every test passed" — but `findings["all_passed"]` is false. This
+    must page the lane as undetermined, never post the all-pass "no defect"
+    notice to an open issue."""
+    doc = world.findings(tests=[])
+    doc["lanes"][0]["run"] = {"outcome": "refused", "pytest_exit": None, "duration_s": 0.0,
+                              "reason": "the sandbox denied the lane's working directory"}
+    doc["all_passed"] = False
+    world.write_findings(doc)
+    assert triage(world) == 0
+    assert len(world.lane_comments) == 1
+    assert "could not classify" in world.lane_comments[0]["body"]
+    assert len(world.pages) == 1
+    assert "undetermined" in world.pages[0][0]
+    assert world.issue_creates == []
+    rec = json.loads((world.meet_dir / "triage.json").read_text())
+    assert rec["dispositions"][0]["action"] == "undetermined"
+
+
+def test_a_later_meeting_with_no_defect_lane_comments_the_open_marked_issue(world):
+    world.write_findings()
+    assert triage(world) == 0           # default good_doc() files the issue
+    issue = world.issue_creates[0]
+
+    world.set_claude(_harness_gap_doc(world))
+    doc2 = world.findings()
+    doc2["generated_at"] = "2026-09-29T05:00:00Z"
+    world.write_findings(doc2)
+    assert triage(world) == 0
+    assert len(world.issue_comments.get(issue["number"], [])) == 1
+    assert issue["state"] == "open"
+
+
+def test_a_later_defect_reopens_an_owner_closed_marked_issue(world):
+    world.write_findings()
+    assert triage(world) == 0           # default good_doc() files the issue
+    issue = world.issue_creates[0]
+    issue["state"] = "closed"           # the owner declares it resolved
+
+    doc2 = world.findings()
+    doc2["generated_at"] = "2026-09-29T06:00:00Z"
+    world.write_findings(doc2)          # still a defect (good_doc() again)
+    assert triage(world) == 0
+    assert len(world.issue_edits) == 1
+    assert world.issue_edits[0]["number"] == issue["number"]
+    assert issue["state"] == "open", "a new defect must not stay hidden behind a closed issue"
+
+
+def test_an_all_passing_meeting_comments_an_open_marked_issue_once(world):
+    world.write_findings()
+    assert triage(world) == 0           # default good_doc() files the issue
+    issue = world.issue_creates[0]
+
+    spawns_before = world.spawns()
+    doc2 = world.findings(tests=[World._t("test_ok", "pass", "passed", None)])
+    doc2["generated_at"] = "2026-09-29T07:00:00Z"
+    doc2["all_passed"] = True
+    world.write_findings(doc2)
+    assert triage(world) == 0
+    assert len(world.issue_comments.get(issue["number"], [])) == 1
+    assert issue["state"] == "open"
+    assert world.spawns() == spawns_before, "an all-pass meeting never spends a triager run"
+
+    # the exact same digest, run again: no second notice comment.
+    assert triage(world) == 0
+    assert len(world.issue_comments.get(issue["number"], [])) == 1
+
+
+def test_dry_run_and_no_post_send_nothing_even_through_already_done_recovery(world, monkeypatch):
+    """A digest already posted, with a disposition still pending from that
+    run, must send nothing to the forge under `--dry-run` or `--no-post` —
+    the same contract the fresh-run path honours by returning before any
+    write."""
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    world.set_claude(_harness_gap_doc(world))
+    world.write_findings()
+    world.lane_comment_status = 500      # the lane comment write fails and stays pending
+    assert triage(world) == 0
+    assert world.lane_patches == [] and world.lane_comments == []
+    world.lane_comment_status = 200
+
+    assert triage(world, "--dry-run") == 0
+    assert world.lane_patches == [] and world.lane_comments == [], \
+        "a dry run must not execute a pending disposition"
+
+    assert triage(world, "--no-post") == 0
+    assert world.lane_patches == [] and world.lane_comments == [], \
+        "--no-post must not execute a pending disposition either"
+
+    # a real run still recovers it.
+    assert triage(world) == 0
+    assert world.lane_patches == [{"state": "closed"}]
+
+
+def test_a_dry_run_never_needs_the_forge_token(world, monkeypatch):
+    """Finding (PR #1334 round 3): the forge token used to be minted before
+    gate 5's all-pass and gate 6's already-done early returns, so a broken
+    token helper refused a `--dry-run` (or an already-fully-done run) that
+    was never going to touch the forge at all."""
+    world.write_findings()
+    assert triage(world) == 0           # a real run, with a working token helper
+
+    monkeypatch.setenv("FLEET_AUTHOR_TOKEN_CMD", "false")
+    assert triage(world, "--dry-run") == 0, "gate 6's already-done --dry-run must not need a token"
+
+    doc2 = world.findings(tests=[World._t("test_ok", "pass", "passed", None)])
+    doc2["generated_at"] = "2026-09-29T08:00:00Z"
+    doc2["all_passed"] = True
+    world.write_findings(doc2)
+    assert triage(world, "--dry-run") == 0, "gate 5's all-pass --dry-run must not need a token"
+
+
+def test_a_post_that_secretly_succeeded_is_recovered_by_the_thread_marker_and_runs_dispositions(world):
+    """D2a: the triage comment POST reports failure, but the write actually
+    landed. The dispositions recorded before the (reported-failed) post stay
+    pending on disk; the next run's thread-marker scan finds the real comment
+    and performs them — never a second lane comment, never a second close."""
+    world.set_claude(_harness_gap_doc(world))
+    world.write_findings()
+    world.post_lie = True
+    assert triage(world) == 1
+    assert world.lane_patches == [], "dispositions are not executed before a confirmed post"
+    world.post_lie = False
+    assert triage(world) == 0
+    assert world.lane_patches == [{"state": "closed"}]
+    assert len(world.lane_comments) == 1
+
+
+# -------------------------------------------------------- unit-level (no forge)
+def test_an_untriaged_nonpass_prevents_closing_even_when_the_rest_are_harness_gap():
+    ln = {"runner": "sub-opus", "pr": 7, "head_sha": "a" * 40}
+    nonpass = [{"lane": "sub-opus", "test": "t::a"}, {"lane": "sub-opus", "test": "t::b"}]
+    verdict = {"items": [{"lane": "sub-opus", "test": "t::a", "class": "test-harness-gap",
+                          "verified": True, "rationale": "r"}]}
+    action, classes = mod.lane_disposition(ln, nonpass, verdict, False)
+    assert action == "undetermined"
+    assert {c["class"] for c in classes} == {"test-harness-gap", "undetermined"}
+
+
+def test_an_unverified_test_harness_gap_item_counts_as_undetermined():
+    ln = {"runner": "sub-opus", "pr": 7, "head_sha": "a" * 40}
+    nonpass = [{"lane": "sub-opus", "test": "t::a"}]
+    verdict = {"items": [{"lane": "sub-opus", "test": "t::a", "class": "test-harness-gap",
+                          "verified": False, "rationale": "r"}]}
+    action, classes = mod.lane_disposition(ln, nonpass, verdict, False)
+    assert action == "undetermined" and classes[0]["class"] == "undetermined"
+
+
+@pytest.mark.parametrize("classes, expected", [
+    (["test-harness-gap", "test-harness-gap"], "close"),
+    (["implementation-defect", "skip-needs-contract"], "defect"),
+    (["spec-or-contract-defect"], "defect"),
+    (["skip-needs-contract", "test-harness-gap"], "contract"),
+    (["undetermined", "test-harness-gap"], "undetermined"),
+    (["undetermined"], "undetermined")])
+def test_lane_disposition_follows_d1s_table(classes, expected):
+    ln = {"runner": "sub-opus", "pr": 7, "head_sha": "a" * 40}
+    nonpass = [{"lane": "sub-opus", "test": f"t::{i}"} for i in range(len(classes))]
+    verdict = {"items": [{"lane": "sub-opus", "test": f"t::{i}", "class": c, "verified": True,
+                          "rationale": "r"} for i, c in enumerate(classes)]}
+    action, _out = mod.lane_disposition(ln, nonpass, verdict, False)
+    assert action == expected
+
+
+def test_a_lane_with_no_nonpass_tests_has_no_disposition():
+    ln = {"runner": "sub-opus", "pr": 7, "head_sha": "a" * 40, "run": {"outcome": "ran"}}
+    action, classes = mod.lane_disposition(ln, [], None, False)
+    assert action is None and classes == []
+
+
+def test_a_lane_that_never_ran_is_undetermined_even_with_no_nonpass_tests():
+    """Finding (PR #1334 round 3): a refused, timed-out or collection-error
+    lane contributes zero entries to `nonpass` — there is no test id to
+    report — but that must never read as "every test passed"."""
+    for outcome in ("refused", "timeout", "collection-error"):
+        ln = {"runner": "sub-opus", "pr": 7, "head_sha": "a" * 40, "run": {"outcome": outcome}}
+        action, classes = mod.lane_disposition(ln, [], None, False)
+        assert action == "undetermined" and classes == []
+
+
+def test_find_defect_issue_matches_a_crlf_marker_line():
+    """Finding (PR #1334 round 3): a web edit on the issue body can write it
+    with CRLF line endings; splitting on a bare `\\n` then leaves a trailing
+    `\\r` on the marker line, which never equals the marker and is missed —
+    the exact bug D3 says must never cause a duplicate issue."""
+    forge = _StubForge()
+    marker_line = mod.DEFECT_ISSUE_MARKER + PLAN
+    forge.issues.append({"number": 7, "state": "open",
+                         "body": f"{marker_line}\r\nsome text\r\n",
+                         "user": {"login": "implbot", "id": 1}})
+    found, reason = mod.find_defect_issue(forge, REPO, PLAN)
+    assert reason is None
+    assert found is not None and found["number"] == 7
+
+
+def test_two_defect_lanes_in_one_meeting_share_one_issue_body():
+    findings = {"lanes": [{"pr": 7, "head_sha": "a" * 40, "runner": "sub-opus"},
+                          {"pr": 8, "head_sha": "b" * 40, "runner": "sub-codex"}]}
+    nonpass = [{"lane": "sub-opus", "test": "t::a", "outcome": "fail", "reason": "r", "source_path": "p"},
+              {"lane": "sub-codex", "test": "t::b", "outcome": "fail", "reason": "r", "source_path": "p"}]
+    verdict = {"items": [
+        {"lane": "sub-opus", "test": "t::a", "class": "implementation-defect", "verified": True, "rationale": "x"},
+        {"lane": "sub-codex", "test": "t::b", "class": "implementation-defect", "verified": True, "rationale": "y"}]}
+    dispositions, notice = mod.decide_dispositions(REPO, PLAN, findings, nonpass, verdict, None)
+    assert {d["action"] for d in dispositions} == {"defect"}
+    body = mod.render_defect_issue_body(PLAN, REPO, dispositions, "http://x/comment")
+    assert f"{REPO}#7" in body and f"{REPO}#8" in body
+    assert notice is None
+
+
+def test_meeting_step_does_not_run_fleet_triage_when_findings_are_current(tmp_path, monkeypatch):
+    """Documents the only retry path for a disposition stuck pending (D2a):
+    the steward's `meeting_step` returns before calling `fleet-triage` at all
+    once `findings_current` is true for the heads, so recovery is a person
+    re-running `fleet-triage` by hand, never an automatic re-triage."""
+    for k in _ENV_KEYS:
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("EUNOMIA_FLEET_DIR", str(tmp_path / "fleet"))
+    monkeypatch.setenv("EUNOMIA_SESSION", "triage-caller-test")
+    monkeypatch.setenv("FLEET_WORK_ROOT", str(tmp_path / "work"))
+    orch = lane_mod._orchestrator_module()
+    impl_head, lane_head = "c" * 40, "d" * 40
+    findings_path = orch.findings_path_for(PLAN, impl_head)
+    findings_path.parent.mkdir(parents=True, exist_ok=True)
+    findings_path.write_text(json.dumps({"impl": {"pr": IMPL_PR, "head_sha": impl_head},
+                                         "lanes": [{"pr": LANE_PR, "head_sha": lane_head}]}))
+
+    class StubForge:
+        def get_pull(self, repo, n):
+            head = impl_head if n == IMPL_PR else lane_head if n == LANE_PR else None
+            return (200, {"head": {"sha": head}}) if head else (404, None)
+
+    forge = StubForge()
+    assert orch.findings_current(PLAN, impl_head, REPO, forge)
+
+    def boom(name, args, timeout=0):
+        raise AssertionError(f"run_program({name!r}) must not run when findings are current")
+    monkeypatch.setattr(orch, "run_program", boom)
+    orch.meeting_step(REPO, PLAN, IMPL_PR, forge, mod.fleetforge, set())
+
+
+def test_fleetforge_still_holds_no_close_or_issue_verb():
+    """`fleetforge` gains no verb (D2/D3's own boundary) — the close and the
+    issue writes go through its transport directly (`fleet-rebase`'s
+    `_close_relanded` precedent), never a new named method on `Forge`."""
+    text = (BIN / "fleetforge.py").read_text()
+    for banned in ("def close_pull", "def delete_pull", "def create_issue(", "def edit_issue(",
+                  "def list_issues("):
+        assert banned not in text, banned
+    for still_there in ("def create_issue_comment(", "def edit_pull_body(", "def create_pull(",
+                       "def post_status("):
+        assert still_there in text, still_there
+
+
+# --------------------------------------------------- stub transport (D2/D2a/D3)
+class _StubForge:
+    """A bare write-verb stub for the disposition executor alone — no HTTP, no
+    World. Records every call; a test can script a sequence of statuses for
+    one phase via `.fail[phase] = [status, ...]`, popped in order."""
+
+    def __init__(self):
+        self.calls = []
+        self.pulls = {}
+        self.issue_comments = {}
+        self.issues = []
+        self._next_cid = 100
+        self._next_issue = 500
+        self.fail = {}
+        self.lie_comment = False
+        self.lie_issue_create = False
+
+    def _status(self, phase):
+        q = self.fail.get(phase)
+        return q.pop(0) if q else None
+
+    def get_pull(self, repo, n):
+        self.calls.append(("get_pull", n))
+        p = self.pulls.get(n)
+        return (200, dict(p)) if p else (404, None)
+
+    def list_issue_comments(self, repo, n, since=None, page=1, limit=50):
+        if page > 1:
+            return 200, []
+        return 200, list(self.issue_comments.get(n, []))
+
+    def create_issue_comment(self, repo, n, body):
+        self.calls.append(("create_issue_comment", n))
+        st = self._status("comment")
+        if st is not None:
+            if self.lie_comment:
+                # D2a's measured shape: the write lands server-side, but the
+                # caller sees a failing status.
+                self._next_cid += 1
+                c = {"id": self._next_cid, "body": body, "user": {"login": "implbot", "id": 1}}
+                self.issue_comments.setdefault(n, []).append(c)
+            return st, None
+        self._next_cid += 1
+        c = {"id": self._next_cid, "body": body, "user": {"login": "implbot", "id": 1}}
+        self.issue_comments.setdefault(n, []).append(c)
+        return 201, c
+
+    def _request(self, method, path, query=None, body=None):
+        self.calls.append((method, path, body))
+        if method == "PATCH" and "/pulls/" in path:
+            st = self._status("close")
+            if st is not None:
+                return st, None
+            n = int(path.rsplit("/", 1)[-1])
+            self.pulls[n]["state"] = "closed"
+            return 200, {"state": "closed"}
+        if method == "GET" and path.endswith("/issues"):
+            st = self._status("issue-list")
+            if st is not None:
+                return st, None
+            return 200, list(self.issues)
+        if method == "POST" and path.endswith("/issues"):
+            st = self._status("issue-create")
+            if st is not None:
+                if self.lie_issue_create:
+                    # D2a's measured shape: the write lands server-side, but
+                    # the caller sees a failing status.
+                    self._next_issue += 1
+                    it = {"number": self._next_issue, "title": (body or {}).get("title"),
+                         "body": (body or {}).get("body"), "state": "open",
+                         "user": {"login": "implbot", "id": 1}}
+                    self.issues.append(it)
+                return st, None
+            self._next_issue += 1
+            it = {"number": self._next_issue, "title": (body or {}).get("title"),
+                 "body": (body or {}).get("body"), "state": "open",
+                 "user": {"login": "implbot", "id": 1}}
+            self.issues.append(it)
+            return 201, it
+        if method == "PATCH" and "/issues/" in path:
+            n = int(path.rsplit("/", 1)[-1])
+            it = next((x for x in self.issues if x["number"] == n), None)
+            it["body"] = (body or {}).get("body", it["body"])
+            return 200, it
+        return 404, None
+
+
+class _RecordingOrch:
+    def __init__(self):
+        self.pages = []
+
+    def notify(self, title, body):
+        self.pages.append((title, body))
+        return False
+
+
+class _NullLog:
+    def note(self, *a, **k):
+        pass
+
+
+def _close_disposition(lane_pr=7, lane_head="a" * 40):
+    return {"pr": lane_pr, "lane_head": lane_head, "runner": "sub-opus", "action": "close",
+           "tests": [{"test": "t::a", "class": "test-harness-gap", "rationale": "r"}],
+           "comment_id": None, "closed": False, "issue": None,
+           "pending": ["comment", "close"], "paged": []}
+
+
+class _PushDuringCommentForge(_StubForge):
+    """A lane push lands in the window between the closing comment and the
+    close PATCH — the comment's own retries and backoff are long enough for
+    that (finding, PR #1334 round 3)."""
+
+    def create_issue_comment(self, repo, n, body):
+        status, comment = super().create_issue_comment(repo, n, body)
+        self.pulls[n]["head"] = {"sha": "b" * 40}
+        return status, comment
+
+
+def test_a_lane_pushed_between_the_comment_and_the_close_is_not_closed_at_its_new_head(monkeypatch):
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    forge = _PushDuringCommentForge()
+    forge.pulls[7] = {"state": "open", "merged": False, "head": {"sha": "a" * 40}}
+    orch = _RecordingOrch()
+    d = _close_disposition(lane_head="a" * 40)
+    mod._execute_disposition(d, REPO, PLAN, "f" * 40, forge, orch, _NullLog(), "http://x/c", None)
+    assert d["closed"] is False and d["skip"] is True and d["pending"] == []
+    closes = [c for c in forge.calls if c[0] == "PATCH" and "/pulls/" in c[1]]
+    assert closes == [], "must not close the lane at its NEW head"
+    assert len(forge.issue_comments.get(7, [])) == 1, "the comment still posts"
+
+
+def test_the_close_write_is_a_patch_to_pulls_with_state_closed(monkeypatch):
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    forge = _StubForge()
+    forge.pulls[7] = {"state": "open", "merged": False, "head": {"sha": "a" * 40}}
+    orch = _RecordingOrch()
+    d = _close_disposition()
+    mod._execute_disposition(d, REPO, PLAN, "f" * 40, forge, orch, _NullLog(), "http://x/c", None)
+    assert d["closed"] is True and d["pending"] == []
+    patches = [c for c in forge.calls if c[0] == "PATCH" and "/pulls/" in c[1]]
+    assert len(patches) == 1
+    assert patches[0] == ("PATCH", f"/repos/{REPO}/pulls/7", {"state": "closed"})
+
+
+def test_the_issue_create_edit_and_list_requests(monkeypatch):
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    forge = _StubForge()
+    forge.pulls[9] = {"state": "open", "merged": False, "head": {"sha": "b" * 40}}
+    entries = [{"pr": 9, "lane_head": "b" * 40, "runner": "sub-opus", "action": "defect",
+               "tests": [{"test": "t::a", "class": "implementation-defect", "rationale": "r"}],
+               "comment_id": None, "closed": False, "issue": None,
+               "pending": ["issue", "comment"], "paged": []}]
+    record = {"dispositions": entries, "no_defect_notice": None}
+    mod.execute_dispositions(record, REPO, PLAN, "f" * 40, forge, _RecordingOrch(), _NullLog(), "http://x/c")
+    assert entries[0]["issue"] is not None and entries[0]["pending"] == []
+    gets = [c for c in forge.calls if c[0] == "GET" and c[1].endswith("/issues")]
+    creates = [c for c in forge.calls if c[0] == "POST" and c[1].endswith("/issues")]
+    assert len(gets) == 1 and len(creates) == 1
+    assert creates[0][0:2] == ("POST", f"/repos/{REPO}/issues")
+    assert creates[0][2]["title"] == f"lane tests for {PLAN} found a defect"
+
+    # a second meeting for the same plan, still a defect: edits the SAME issue.
+    entries2 = [{"pr": 9, "lane_head": "c" * 40, "runner": "sub-opus", "action": "defect",
+                "tests": [{"test": "t::b", "class": "implementation-defect", "rationale": "r2"}],
+                "comment_id": None, "closed": False, "issue": None,
+                "pending": ["issue", "comment"], "paged": []}]
+    forge.pulls[9]["head"] = {"sha": "c" * 40}
+    record2 = {"dispositions": entries2, "no_defect_notice": None}
+    mod.execute_dispositions(record2, REPO, PLAN, "f" * 40, forge, _RecordingOrch(), _NullLog(), "http://x/c")
+    edits = [c for c in forge.calls if c[0] == "PATCH" and "/issues/" in c[1]]
+    assert len(edits) == 1
+    assert edits[0][1] == f"/repos/{REPO}/issues/{entries[0]['issue']}"
+    assert "body" in edits[0][2]
+
+
+def test_the_no_defect_notice_lookup_being_unreadable_pages_and_retries(monkeypatch):
+    """Finding (PR #1334 round 3): `decide_dispositions` used to resolve the
+    no-defect notice's issue lookup itself and silently drop the notice when
+    that lookup was unreadable — no retry recorded, no page. The lookup is
+    now deferred to `_maybe_notify_no_defect`'s own execution, which must
+    page once and leave the notice pending until the lookup succeeds."""
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    forge = _StubForge()
+    forge.fail["issue-list"] = [0, 0]
+    record = {"dispositions": [],
+             "no_defect_notice": {"issue": None, "pending": True, "comment_id": None, "paged": []}}
+    orch = _RecordingOrch()
+    mod._maybe_notify_no_defect(record, REPO, PLAN, "f" * 40, forge, orch, _NullLog(), "http://x/c")
+    assert record["no_defect_notice"]["pending"] is True
+    assert record["no_defect_notice"]["issue"] is None
+    assert len(orch.pages) == 1
+    assert "fleet-triage" in orch.pages[0][1] and PLAN in orch.pages[0][1]
+
+    # a second call, still unreadable, does not re-page the same failure.
+    mod._maybe_notify_no_defect(record, REPO, PLAN, "f" * 40, forge, orch, _NullLog(), "http://x/c")
+    assert record["no_defect_notice"]["pending"] is True
+    assert len(orch.pages) == 1
+
+    # once the lookup resolves, the notice posts and is never re-paged.
+    forge.issues.append({"number": 42, "state": "open", "body": f"{mod.DEFECT_ISSUE_MARKER}{PLAN}",
+                         "user": {"login": "implbot", "id": 1}})
+    mod._maybe_notify_no_defect(record, REPO, PLAN, "f" * 40, forge, orch, _NullLog(), "http://x/c")
+    assert record["no_defect_notice"]["pending"] is False
+    assert record["no_defect_notice"]["issue"] == 42
+    assert len(orch.pages) == 1, "no second page once the lookup resolves"
+    assert len(forge.issue_comments.get(42, [])) == 1
+
+
+def test_the_no_defect_notice_write_failing_after_retries_pages_once(monkeypatch):
+    """Finding (PR #1334 round 3): the no-defect notice's own comment POST
+    failing after in-call retries used to just return, with no page — the
+    one forge write in this program that never had D2a's "paged once"
+    guarantee."""
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    forge = _StubForge()
+    forge.issues.append({"number": 42, "state": "open", "body": f"{mod.DEFECT_ISSUE_MARKER}{PLAN}",
+                         "user": {"login": "implbot", "id": 1}})
+    forge.fail["comment"] = [0, 0, 0]
+    record = {"dispositions": [],
+             "no_defect_notice": {"issue": None, "pending": True, "comment_id": None, "paged": []}}
+    orch = _RecordingOrch()
+    mod._maybe_notify_no_defect(record, REPO, PLAN, "f" * 40, forge, orch, _NullLog(), "http://x/c")
+    assert record["no_defect_notice"]["pending"] is True
+    assert len(orch.pages) == 1
+    assert len(forge.issue_comments.get(42, [])) == 0
+
+    # a later, successful call posts the notice and never re-pages the
+    # earlier write failure.
+    forge.fail["comment"] = []
+    mod._maybe_notify_no_defect(record, REPO, PLAN, "f" * 40, forge, orch, _NullLog(), "http://x/c")
+    assert record["no_defect_notice"]["pending"] is False
+    assert len(orch.pages) == 1
+    assert len(forge.issue_comments.get(42, [])) == 1
+
+
+def test_a_defect_issue_create_that_landed_but_reported_failure_is_not_duplicated(monkeypatch):
+    """Finding (PR #1334 round 3): the POST that creates the shared defect
+    issue lands server-side but the response reports a transport failure
+    (D2a's measured shape). Blindly retrying the create, with no re-lookup
+    in between, would file a second `Lane-defects-for:` issue. The retry
+    must find the one that already landed instead."""
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    forge = _StubForge()
+    forge.pulls[9] = {"state": "open", "merged": False, "head": {"sha": "b" * 40}}
+    forge.fail["issue-create"] = [0]
+    forge.lie_issue_create = True
+    entries = [{"pr": 9, "lane_head": "b" * 40, "runner": "sub-opus", "action": "defect",
+               "tests": [{"test": "t::a", "class": "implementation-defect", "rationale": "r"}],
+               "comment_id": None, "closed": False, "issue": None,
+               "pending": ["issue", "comment"], "paged": []}]
+    record = {"dispositions": entries, "no_defect_notice": None}
+    orch = _RecordingOrch()
+    mod.execute_dispositions(record, REPO, PLAN, "f" * 40, forge, orch, _NullLog(), "http://x/c")
+    assert entries[0]["issue"] is not None and entries[0]["pending"] == []
+    assert orch.pages == [], "the landed-but-reported-failed create is recovered, never paged"
+    creates = [c for c in forge.calls if c[0] == "POST" and c[1].endswith("/issues")]
+    assert len(creates) == 1, "the retry recovers it by lookup, never a second POST"
+    assert len(forge.issues) == 1, "never a duplicate issue"
+
+
+def test_a_close_that_fails_three_times_is_pending_and_paged_once(monkeypatch):
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    forge = _StubForge()
+    forge.pulls[7] = {"state": "open", "merged": False, "head": {"sha": "a" * 40}}
+    forge.fail["close"] = [0, 0, 0]
+    orch = _RecordingOrch()
+    d = _close_disposition()
+    mod._execute_disposition(d, REPO, PLAN, "f" * 40, forge, orch, _NullLog(), "http://x/c", None)
+    assert d["closed"] is False and d["pending"] == ["close"]
+    assert len(orch.pages) == 1
+    assert "fleet-triage" in orch.pages[0][1] and PLAN in orch.pages[0][1]
+    closes = [c for c in forge.calls if c[0] == "PATCH" and "/pulls/" in c[1]]
+    assert len(closes) == 3
+
+
+def test_a_close_that_fails_once_then_succeeds_pages_nothing(monkeypatch):
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    forge = _StubForge()
+    forge.pulls[7] = {"state": "open", "merged": False, "head": {"sha": "a" * 40}}
+    forge.fail["close"] = [0]
+    orch = _RecordingOrch()
+    d = _close_disposition()
+    mod._execute_disposition(d, REPO, PLAN, "f" * 40, forge, orch, _NullLog(), "http://x/c", None)
+    assert d["closed"] is True and d["pending"] == [] and orch.pages == []
+
+
+def test_a_second_call_performs_only_the_pending_close_and_posts_no_second_comment(monkeypatch):
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    forge = _StubForge()
+    forge.pulls[7] = {"state": "open", "merged": False, "head": {"sha": "a" * 40}}
+    forge.fail["close"] = [0, 0, 0]
+    orch = _RecordingOrch()
+    d = _close_disposition()
+    mod._execute_disposition(d, REPO, PLAN, "f" * 40, forge, orch, _NullLog(), "http://x/c", None)
+    assert d["pending"] == ["close"]
+    assert len(forge.issue_comments.get(7, [])) == 1
+
+    mod._execute_disposition(d, REPO, PLAN, "f" * 40, forge, orch, _NullLog(), "http://x/c", None)
+    assert d["closed"] is True and d["pending"] == []
+    assert len(forge.issue_comments.get(7, [])) == 1, "no second lane comment"
+
+
+def test_the_issue_lookups_listing_failure_leaves_the_issue_pending(monkeypatch):
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    forge = _StubForge()
+    forge.pulls[9] = {"state": "open", "merged": False, "head": {"sha": "b" * 40}}
+    forge.fail["issue-list"] = [0]
+    entries = [{"pr": 9, "lane_head": "b" * 40, "runner": "sub-opus", "action": "defect",
+               "tests": [{"test": "t::a", "class": "implementation-defect", "rationale": "r"}],
+               "comment_id": None, "closed": False, "issue": None,
+               "pending": ["issue", "comment"], "paged": []}]
+    record = {"dispositions": entries, "no_defect_notice": None}
+    orch = _RecordingOrch()
+    mod.execute_dispositions(record, REPO, PLAN, "f" * 40, forge, orch, _NullLog(), "http://x/c")
+    assert entries[0]["issue"] is None and "issue" in entries[0]["pending"]
+    assert forge.issues == []
+    assert len(orch.pages) == 1, "an unreadable lookup must page, not only log"
+    assert "fleet-triage" in orch.pages[0][1] and PLAN in orch.pages[0][1]
+
+    # a second call for the same digest does not re-page the same failure.
+    mod.execute_dispositions(record, REPO, PLAN, "f" * 40, forge, orch, _NullLog(), "http://x/c")
+    assert len(orch.pages) == 1
+
+
+def test_a_create_or_edit_failure_on_the_defect_issue_pages_once(monkeypatch):
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    forge = _StubForge()
+    forge.pulls[9] = {"state": "open", "merged": False, "head": {"sha": "b" * 40}}
+    forge.fail["issue-create"] = [0, 0, 0]
+    entries = [{"pr": 9, "lane_head": "b" * 40, "runner": "sub-opus", "action": "defect",
+               "tests": [{"test": "t::a", "class": "implementation-defect", "rationale": "r"}],
+               "comment_id": None, "closed": False, "issue": None,
+               "pending": ["issue", "comment"], "paged": []}]
+    record = {"dispositions": entries, "no_defect_notice": None}
+    orch = _RecordingOrch()
+    mod.execute_dispositions(record, REPO, PLAN, "f" * 40, forge, orch, _NullLog(), "http://x/c")
+    assert entries[0]["issue"] is None and "issue" in entries[0]["pending"]
+    assert len(orch.pages) == 1
+    creates = [c for c in forge.calls if c[0] == "POST" and c[1].endswith("/issues")]
+    assert len(creates) == 3
+
+
+def test_a_gate_skipped_lane_is_excluded_from_the_defect_body_and_the_undetermined_page(monkeypatch):
+    """Finding: a lane the gate finds closed or moved must not be listed in
+    the defect issue's body (and re-PATCHed forever for it), and must not be
+    named on the undetermined page — its disposition for THIS digest no
+    longer applies."""
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    forge = _StubForge()
+    forge.pulls[9] = {"state": "open", "merged": False, "head": {"sha": "b" * 40}}
+    forge.pulls[11] = {"state": "closed", "merged": False, "head": {"sha": "c" * 40}}
+    entries = [
+        {"pr": 9, "lane_head": "b" * 40, "runner": "sub-opus", "action": "defect",
+         "tests": [{"test": "t::a", "class": "implementation-defect", "rationale": "r"}],
+         "comment_id": None, "closed": False, "issue": None,
+         "pending": ["issue", "comment"], "paged": []},
+        {"pr": 11, "lane_head": "c" * 40, "runner": "sub-codex", "action": "defect",
+         "tests": [{"test": "t::b", "class": "implementation-defect", "rationale": "r2"}],
+         "comment_id": None, "closed": False, "issue": None,
+         "pending": ["issue", "comment"], "paged": []},
+        {"pr": 11, "lane_head": "c" * 40, "runner": "sub-codex", "action": "undetermined",
+         "tests": [{"test": "t::c", "class": "undetermined", "rationale": None}],
+         "comment_id": None, "closed": False, "issue": None, "pending": ["comment"], "paged": []}]
+    record = {"dispositions": entries, "no_defect_notice": None}
+    orch = _RecordingOrch()
+    mod.execute_dispositions(record, REPO, PLAN, "f" * 40, forge, orch, _NullLog(), "http://x/c")
+    creates = [c for c in forge.calls if c[0] == "POST" and c[1].endswith("/issues")]
+    assert len(creates) == 1
+    assert f"{REPO}#9" in creates[0][2]["body"]
+    assert f"{REPO}#11" not in creates[0][2]["body"], "the closed lane must not appear in the body"
+    pages = [p for p in orch.pages if "undetermined" in p[0]]
+    assert pages == [], "the closed lane's undetermined disposition must not page"
+
+
+def test_a_recovered_gate_rebuilds_the_defect_issue_body_to_include_it(monkeypatch):
+    """Finding (PR #1334 round 3): a defect lane whose gate was unreadable on
+    the run that created the shared issue must have the issue's body rebuilt
+    to include it once its gate recovers — not just be silently linked to a
+    body that was never rebuilt to list it."""
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    forge = _StubForge()
+    forge.pulls[9] = {"state": "open", "merged": False, "head": {"sha": "b" * 40}}
+    # pr 11's pull is unreadable on this first run (not yet in forge.pulls).
+    entries = [
+        {"pr": 9, "lane_head": "b" * 40, "runner": "sub-opus", "action": "defect",
+         "tests": [{"test": "t::a", "class": "implementation-defect", "rationale": "r"}],
+         "comment_id": None, "closed": False, "issue": None,
+         "pending": ["issue", "comment"], "paged": []},
+        {"pr": 11, "lane_head": "c" * 40, "runner": "sub-codex", "action": "defect",
+         "tests": [{"test": "t::b", "class": "implementation-defect", "rationale": "r2"}],
+         "comment_id": None, "closed": False, "issue": None,
+         "pending": ["issue", "comment"], "paged": []}]
+    record = {"dispositions": entries, "no_defect_notice": None}
+    orch = _RecordingOrch()
+    mod.execute_dispositions(record, REPO, PLAN, "f" * 40, forge, orch, _NullLog(), "http://x/c")
+    issue_number = entries[0]["issue"]
+    assert issue_number is not None
+    assert entries[1]["issue"] is None, "pr 11's gate was unreadable — still pending"
+    creates = [c for c in forge.calls if c[0] == "POST" and c[1].endswith("/issues")]
+    assert len(creates) == 1
+    assert f"{REPO}#11" not in creates[0][2]["body"]
+
+    # pr 11's pull becomes readable (the forge recovers); a later run for the
+    # same digest must link it AND rebuild the issue body to include it.
+    forge.pulls[11] = {"state": "open", "merged": False, "head": {"sha": "c" * 40}}
+    mod.execute_dispositions(record, REPO, PLAN, "f" * 40, forge, orch, _NullLog(), "http://x/c")
+    assert entries[1]["issue"] == issue_number
+    edits = [c for c in forge.calls if c[0] == "PATCH" and f"/issues/{issue_number}" in c[1]]
+    assert len(edits) == 1
+    assert f"{REPO}#11" in edits[0][2]["body"], "the body must be rebuilt to include the recovered lane"
+
+    # a THIRD defect lane is unreadable on its own first run, after 9 and 11
+    # are both already fully linked (`pending == []`, excluded from `active`
+    # before their forge state is even read). Finding (PR #1334 round 3):
+    # the retry that links pr 13 must not rebuild the body from `active`
+    # alone — that would drop 9 and 11, already-finished, from the body.
+    entries.append({"pr": 13, "lane_head": "d" * 40, "runner": "sub-antigravity", "action": "defect",
+                    "tests": [{"test": "t::c", "class": "implementation-defect", "rationale": "r3"}],
+                    "comment_id": None, "closed": False, "issue": None,
+                    "pending": ["issue", "comment"], "paged": []})
+    mod.execute_dispositions(record, REPO, PLAN, "f" * 40, forge, orch, _NullLog(), "http://x/c")
+    assert entries[2]["issue"] is None, "pr 13's gate was unreadable — still pending"
+    edits = [c for c in forge.calls if c[0] == "PATCH" and f"/issues/{issue_number}" in c[1]]
+    assert len(edits) == 1, "an unreadable lane's own run touches the issue not at all"
+
+    forge.pulls[13] = {"state": "open", "merged": False, "head": {"sha": "d" * 40}}
+    mod.execute_dispositions(record, REPO, PLAN, "f" * 40, forge, orch, _NullLog(), "http://x/c")
+    assert entries[2]["issue"] == issue_number
+    edits = [c for c in forge.calls if c[0] == "PATCH" and f"/issues/{issue_number}" in c[1]]
+    assert len(edits) == 2
+    body = edits[-1][2]["body"]
+    assert f"{REPO}#9" in body and f"{REPO}#11" in body and f"{REPO}#13" in body, \
+        "linking pr 13 must not erase the already-finished pr 9 and pr 11 from the body"
+
+
+def test_a_reopened_lane_is_only_reclosed_after_its_head_moves(monkeypatch):
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    forge = _StubForge()
+    head = "a" * 40
+    forge.pulls[7] = {"state": "open", "merged": False, "head": {"sha": head}}
+    orch = _RecordingOrch()
+    d = _close_disposition(lane_head=head)
+    mod._execute_disposition(d, REPO, PLAN, "f" * 40, forge, orch, _NullLog(), "http://x/c", None)
+    assert d["closed"] is True and d["pending"] == []
+
+    # the owner reopens it, at the SAME head: a fresh disposition for a new
+    # digest (hence a different triage comment_url — a new meeting's own
+    # comment, never the one this lane was already closed against) must not
+    # re-close it.
+    forge.pulls[7]["state"] = "open"
+    d2 = _close_disposition(lane_head=head)
+    mod._execute_disposition(d2, REPO, PLAN, "f" * 40, forge, orch, _NullLog(), "http://x/c2", None)
+    assert d2["pending"] == [] and forge.pulls[7]["state"] == "open"
+    closes = [c for c in forge.calls if c[0] == "PATCH" and "/pulls/" in c[1]]
+    assert len(closes) == 1, "must not re-close at the same head"
+
+    # the head MOVES: a fresh disposition at the new head closes it again.
+    new_head = "b" * 40
+    forge.pulls[7]["head"] = {"sha": new_head}
+    d3 = _close_disposition(lane_head=new_head)
+    mod._execute_disposition(d3, REPO, PLAN, "f" * 40, forge, orch, _NullLog(), "http://x/c3", None)
+    assert d3["closed"] is True
+    closes = [c for c in forge.calls if c[0] == "PATCH" and "/pulls/" in c[1]]
+    assert len(closes) == 2
+
+
+def test_a_close_comment_that_landed_but_reported_failure_is_recovered_not_abandoned(monkeypatch):
+    """The bug the reopen guard must not repeat: a comment POST that
+    actually landed (the marker is really on the thread) but whose response
+    reported failure must not read as "a person reopened an already-closed
+    lane" — that is the SAME digest's own in-flight post, told apart from a
+    genuine past-digest reopen by this disposition's own `comment_url`. The
+    retry loop recovers it (and then closes) within this same call."""
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    forge = _StubForge()
+    forge.pulls[7] = {"state": "open", "merged": False, "head": {"sha": "a" * 40}}
+    forge.fail["comment"] = [0]
+    forge.lie_comment = True
+    orch = _RecordingOrch()
+    d = _close_disposition()
+    mod._execute_disposition(d, REPO, PLAN, "f" * 40, forge, orch, _NullLog(), "http://x/c", None)
+    assert d["closed"] is True and d["pending"] == [], \
+        "the landed-but-reported-failed comment is recovered, never abandoned, and the close follows"
+    assert len(forge.issue_comments.get(7, [])) == 1, "the lied-about POST really landed, once"
+
+    # A later, fully independent call (the next hand rerun) must not post or
+    # close a second time.
+    d2 = _close_disposition()
+    d2["comment_id"], d2["closed"], d2["pending"] = None, False, ["comment", "close"]
+    mod._execute_disposition(d2, REPO, PLAN, "f" * 40, forge, orch, _NullLog(), "http://x/c", None)
+    assert len(forge.issue_comments.get(7, [])) == 1, "never duplicated"
+    closes = [c for c in forge.calls if c[0] == "PATCH" and "/pulls/" in c[1]]
+    assert len(closes) == 1, "never re-closed"
 
 
 # ================================================================ live confinement

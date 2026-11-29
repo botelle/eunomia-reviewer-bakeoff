@@ -2191,7 +2191,12 @@ runner is `sub-opus` (the one runner in its adapter table). The triager holds
 (measured on the installed CLI, not assumed), over an exported copy of the
 implementation and no other tool. Every citation it returns is checked against
 the files, and the wrapper, not the triager, decides what counts as verified. It
-never posts a commit status or a review and never starts a fix round.
+never posts a commit status or a review and never starts a fix round. After the
+comment is decided, it also acts on every lane PR named in the findings
+document (plan 0176): closed when every one of its non-pass tests verified
+`test-harness-gap`, kept open with one shared issue when a defect verified,
+kept open with a contract-needed comment, or kept open and paged once —
+`docs/meeting-triage.md`, "What happens to the lane".
 
 **Exit codes.**
 - `0`: the comment was posted, was already posted for this findings digest, every
@@ -2208,13 +2213,38 @@ never posts a commit status or a review and never starts a fix round.
 **Writes.**
 - Beside the findings document, `triage.json` (the findings digest, the runner,
   the model the CLI reported, the prompt hash, the triager's raw document, each
-  item's verification result and the posted comment id) and `prompt.txt`.
+  item's verification result, the posted comment id, and every lane's
+  disposition with its pending steps) and `prompt.txt`.
 - One comment on the implementation pull request, opening with
   `<!-- eunomia:meeting-triage findings=<digest> status=ok -->` or
   `... status=failed -->`. At most one `status=ok` comment per findings digest;
   a `status=failed` comment does not count as done, so a by-hand rerun for the
   same digest spawns the triager again.
-- A run log under the fleet work area. No database table and no event.
+- Per lane PR (plan 0176): a comment, and — only when every one of that lane's
+  non-pass tests verified `test-harness-gap` — a PATCH closing it, carrying
+  `<!-- eunomia:lane-closed plan=<plan> head=<lane head sha> -->`. A later run
+  tells apart its own in-flight retry of that comment (the same findings
+  digest's triage-comment url is in the body) from a genuine reopen at a
+  DIFFERENT digest (that url is absent) — only the latter is left alone until
+  the head moves. `fleetforge` gains no verb for this: the close, and the one
+  issue per `(repo, plan)` a verified `implementation-defect` or
+  `spec-or-contract-defect` gets filed under (`Lane-defects-for: <plan>`,
+  created or edited — and reopened, if the owner had closed it — never
+  duplicated), go through `fleetforge`'s transport directly, the
+  `fleet-rebase` `_close_relanded` precedent. A lane the gate finds closed or
+  moved is skipped, silently, forever at that head; one the gate could not
+  even read is paged, like any other failed step, and retried. A write still
+  failing after three tries, 2s/8s apart, pages once naming the retry
+  command; a comment post is never blindly retried (it is not idempotent) —
+  each attempt first checks the thread for its own already-landed copy.
+- One comment on the shared `Lane-defects-for: <plan>` issue, when it is open
+  and this run keeps no lane for a defect — including an all-pass meeting,
+  the strongest form of "no lane kept for a defect" (`docs/meeting-triage.md`,
+  "A defect"). This fires even on the "nothing to triage" exit `0` path,
+  which otherwise posts no comment on the implementation pull request at all.
+- A run log under the fleet work area. No database table and no event — plan
+  0176 left `lane-closed`/`lane-kept` event-type registration (`bin/fleet-emit`,
+  `bin/fleet-events`) as a follow-up, because the event set needs a SPEC PR.
 
 **Shape.** The comment lists the plan, the implementation sha, each lane pull
 request with its head and prompt hash, and the triager's runner and reported
