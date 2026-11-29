@@ -1,0 +1,781 @@
+name: CI
+
+# Runs on every push EXCEPT a plans-only one, so a branch is tested before a PR
+# exists — the cheap deterministic gate goes first, and an expensive review is
+# never spent on code that does not pass. This is roadmap row 8's ordering, at
+# the repo level. It also keeps `main` covered after a merge, which a
+# pull_request-only trigger does not.
+#
+# "Except" is doing real work in that sentence and there are two cases where the
+# forge decides it, not this file — see FIRST PUSH below. Both were found by
+# review 2147 after the ignore list landed.
+# push ONLY. Forgejo publishes no merge ref (only refs/pull/N/head), so a
+# `pull_request` run builds the same tree the `push` run already built — the
+# two statuses on 755a5b9 carry one head_sha. It bought nothing and cost a
+# duplicate. Proving the MERGE is a separate job: see ADR-0002 and
+# bin/fleet-candidate.
+# `paths-ignore`, not a per-job condition: a plans-only push skips this workflow
+# entirely and `Plans` (.forgejo/workflows/plans.yml) covers it in milliseconds
+# instead of four minutes. A mixed push — any file outside plans/ — still runs the
+# whole suite, because `paths-ignore` skips only when EVERY changed path matches.
+#
+# `docs/adr/**` is ignored too, with plans.yml running the suite tests that read
+# it (tests/test_adr_status.py and the ADR-0006 sentences in
+# test_orchestrator_session.py). Only that subtree: see the next paragraph.
+#
+# `docs/**` IS NOT IGNORED, and the reason is the rule for anything added here:
+# an ignored path must be one the SUITE does not read. It reads two docs and
+# EXECUTES them — tests/test_fleet_cr.py runs every fenced block in
+# docs/launch-preamble.md, tests/test_fleet_heartbeat.py runs docs/takeover.md —
+# so a docs-only push with a broken command would skip the suite, take a green
+# from Plans, merge, skip the suite again on main (that push is docs-only too),
+# and surface as a red main under the next unrelated author. `plans/**` is
+# ignorable only because plans.yml runs the SAME `fleet-plan lint` that the
+# suite's test_repo_plans_are_valid runs — the check moves lanes, it does not
+# disappear. test_nothing_the_suite_reads_is_ignored_by_ci enforces this.
+#
+# THE PUSH DIFF IS NOT THE CHANGE — three cases. (a) and (b) were VERIFIED
+# against Forgejo 15's implementation by review 2147; (c) was measured on #211.
+# None of this is a suspicion and it must not be softened back into one.
+#
+# (a) PLANS-TIPPED FIRST PUSH. `GetFilesChangedBetween` runs
+#     `git diff-tree --root -r <head>` alone when `before` is the zero SHA, so a
+#     new branch's first push is filtered on its TIP COMMIT only. A branch whose
+#     last commit touches only plans/ therefore skips this workflow and carries a
+#     real `Plans` green over untested code. That is not a corner case here: plans
+#     0004 and 0010 require the implementer's PR to flip the plan's `status:` to
+#     `done`, and the natural commit order is code first, status flip last, one
+#     push. The consumer of that green is the review dispatcher, which is
+#     automated and cannot read this comment. MITIGATED in plans.yml — see (c)
+#     for what that gate now asks.
+#
+# (b) MERGE-COMMIT-TIPPED FIRST PUSH. `git diff-tree` prints nothing for a merge
+#     commit without `-m`, so the changed-file list is EMPTY. An empty list means
+#     this workflow's `paths-ignore` matches everything and skips, and plans.yml's
+#     `paths` matches nothing and also skips: the head gets NO status at all.
+#     Three of roughly sixty merged branches in this repo have a merge-commit tip,
+#     and `git merge main` before a first push is routine conflict resolution.
+#     NOT mitigated here, deliberately: a missing status is the safe direction —
+#     `dispatch-review.py:ci_verdict` treats it as a warning to investigate, not
+#     as a pass — whereas (a) produces a green that is affirmatively wrong.
+#
+# (c) FORCE PUSH. `before` is a real SHA that is NOT an ancestor of `after`, so
+#     `GetFilesChangedBetween` returns the rebase delta rather than the change.
+#     An earlier version of this comment claimed the opposite — "every later
+#     push to the branch has a real `before` SHA and ci.yml decides correctly" —
+#     and #211 falsified it on 2026-09-08. That PR changes one file,
+#     tests/test_launchd_units.py. It was rebased onto a main whose only
+#     movement was in plans/, so the push diff was plans-only, this workflow's
+#     `paths-ignore` skipped the whole suite, and the head carried exactly one
+#     status: a real `Plans / lint` green, blind to the only file the PR
+#     touches. The dispatcher read it as clean and was about to spend a review
+#     round on a commit that had never been built.
+#
+#     Rebasing before opening a PR is routine, and the fleet's own house rule
+#     ("branch from main, PR against main") produces it, so this is the common
+#     case of the three, not the exotic one.
+#
+#     MITIGATED in plans.yml, which no longer asks HOW the push arrived. Asking
+#     that means enumerating (a), (b) and (c) correctly and forever; the gate
+#     now asks what `merge-base..HEAD` contains, which is the same range the
+#     reviewer and the PR see and is unaffected by the push shape. That
+#     subsumes (a) as well.
+#
+# The durable fix for all three is in dispatch-review.py: require the `CI /
+# tests` context whenever `base..head` leaves plans/, so a green from a workflow
+# that read none of the changed files is not read as a pass. That is a talos
+# change and outside this repo's lease; it shipped as operator/talos#37. The two
+# halves are independent on purpose — this file makes the suite RUN, talos makes
+# its absence VISIBLE — and neither is sufficient alone.
+#
+# Measured 2026-09-07: 15 runs between 12:00 and 13:34, median 258 s between
+# starts, one lane wide (see the concurrency note below). Most of that queue was
+# markdown running a 433-test suite, and a plan PR waited 15 minutes for a runner
+# without its own job ever starting.
+#
+# NOT ignored: `SPEC.md` and every other top-level file. SPEC declares the closed
+# event-type set that `bin/fleet-emit` and `bin/fleet-events` duplicate, the suite
+# is what compares them, and a `**.md` ignore would take that comparison out on a
+# SPEC-only change — which is exactly the shape of the drift PR #84 had to fix.
+on:
+  push:
+    paths-ignore:
+      - 'plans/**'
+      - 'docs/adr/**'
+    # A test lane's result lands under this namespace, opened as a draft PR
+    # by bin/fleet-lane (plan 0070) — untested vendor-authored files, and
+    # ci.yml's `tests` job runs pytest on every push it does not ignore. A
+    # test file landed under tests/ would execute on this self-hosted runner
+    # the moment the wrapper pushed it, before any human had read it. The
+    # `agent/tests/<plan>/<runner>` shape (never a bare `agent/…`) is what
+    # makes this ignore specific to the lane's own branches.
+    branches-ignore:
+      - 'agent/tests/**'
+
+# Both triggers fire for a branch that has a PR open, so the same commit is
+# tested twice — deliberate above, and harmless on a hosted runner. On the
+# self-hosted `cihost` runner it is a race: two jobs check out and build a
+# .venv in the same place, and they corrupt each other.
+#
+# Observed 2026-09-02 on f15b67d5, which produced two statuses for one commit —
+# `CI / tests (pull_request)` succeeded and `CI / tests (push)` failed, with
+# identical code. The push run was then read as a red build and correctly
+# refused a review round, so a scheduling artifact blocked real work.
+#
+# A QUEUE, not a canceller, scoped to one ref.
+#
+# Two corrections are baked into that line, both learned the expensive way.
+#
+# 1. An earlier version keyed on `github.ref` and grouped NOTHING: the two
+#    triggers did not share a ref for one commit (on 755a5b9 the push run
+#    reported head_branch `feat/fleet-reviews`, the pull_request run `#24`).
+#    `github.head_ref || github.ref`, the widely copied form, failed
+#    identically. That failure needed TWO EVENT TYPES disagreeing on the ref
+#    for the SAME commit, and `pull_request` is gone now — push only
+#    (`test_only_one_trigger_fires_per_commit`). A push event always carries
+#    exactly one ref, so keying on `github.ref` groups correctly within one
+#    push. This is NOT "one commit maps to one ref": ADR-0002 §1 is explicit
+#    that pushing an already-built commit to a SECOND ref fires a second push
+#    run with ITS OWN ref — and that is D4's intended per-ref split working as
+#    designed, not a repeat of the 755a5b9 failure, which was two DIFFERENT
+#    refs reported for ONE push and stops happening once `pull_request` is gone.
+#
+# 2. Keying on the commit then grouped them correctly — and made things WORSE,
+#    because `cancel-in-progress: true` killed one of the pair, and a cancelled
+#    run reports as `failure` on the commit status (measured on 0a46e6f). The
+#    review dispatcher refuses a red build, so a scheduling artifact blocked
+#    real work again, by a new route. Never cancel a run whose status something
+#    else consumes as a verdict.
+#
+# PER-REF (plan 0113), not the one literal lane every branch queued behind
+# until this changed. The literal lane existed because this runner's workspace
+# is per-repository, so two eunomia jobs at once shared a checkout and a
+# .venv — run 21 is the proof, a failure on a tree BYTE-IDENTICAL to one that
+# had already passed twice (4347177 and ea57062 both have tree 19c4bb0b), so
+# nothing in its code could explain it. Loosening that lane was not assumed
+# safe: docs/fleet-history.md, "What two eunomia runs share (plan 0113)",
+# inventories every piece of host state two concurrent runs could touch, and
+# D2 there pointed the pip cache and pytest's base temp at a per-run
+# directory, in every job that installs or tests. What is left shared — the
+# one Colima VM, act's own action cache under `~/.cache/act/`, the pinned
+# pyright build's npm cache (redirecting it would cost every run a fresh
+# registry fetch, for a collision D1 never observed), and anything a test
+# writes outside `tmp_path` that no env var redirects — is recorded there as
+# *shared, not redirectable*, for the revert trigger below to watch. 3
+# isolated and 3 control rounds of 3
+# overlapping runs each (108 jobs, all green, every round with a measured
+# cross-branch `tests (cihost)` overlap) are recorded under
+# docs/ci-evidence/0113/ and summarized in that section; `fleet-ci-stress
+# gate` passes on them. Run 21 was NOT reproduced in those 18 overlapping
+# runs — that section states what the control rounds do and do not prove, and
+# it is not "the mechanism was found".
+#
+# SAME PREFIX in all three files, not `${{ github.workflow }}`: two workflows
+# pushing to one ref still share the per-repository workspace above, so `CI`
+# and `Plans` (or `deploy-docsite`) running at once on one branch is the same
+# collision as two runs of one workflow, and a workflow-keyed group would
+# reintroduce it by a new route. This is the narrow step taken — different
+# BRANCHES running in parallel — and nothing wider: a sha, `head_ref` or
+# `run_id` would let two pushes to ONE branch overlap, which D3 did not
+# measure.
+#
+# REVERT TRIGGER (plan 0113 D5): go back to `group: eunomia-cihost-workspace`
+# in all three files — one PR against main reverting this commit and its test
+# change — when any eunomia CI job goes red on a tree that already has a green
+# run elsewhere (compare `git rev-parse <sha>^{tree}`, the run-21 signature)
+# AND the failure does not reproduce locally under the same pytest-randomly
+# seed (`-p randomly --randomly-seed=<seed from the log>`; `-p` takes a plugin
+# module name, so the seed is never passed through it — a failure that
+# reproduces under its seed is an order-dependent test, not concurrency). Also
+# revert if a red log names one of the *shared, not redirectable* paths above.
+# This trigger does not expire: the signature means the same thing whenever it
+# appears.
+concurrency:
+  group: eunomia-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # `tests` runs on `cihost`, the macOS host, only. It used to run on
+  # `cihost-linux` as well, for plan 0024 Track A's host-vs-container
+  # comparison. That comparison is recorded in docs/fleet-history.md, and
+  # ADR-0007 was amended on 2026-11-08 to drop the second full-suite run:
+  # the fleet runs on macOS only, and every push paid about 11 minutes of
+  # cihost CPU for a column nobody reads. `probe-reach` below still runs on
+  # both labels, because it checks what the container itself can reach.
+  #
+  # The matrix stays, with one label, so the status keeps its name
+  # (`CI / tests (cihost)`) and CI_LABEL keeps working for plans.yml.
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        label: [cihost]
+    name: tests (${{ matrix.label }})
+    runs-on: ${{ matrix.label }}
+    timeout-minutes: 10
+    # This is NOT covering for the test suite: every test file that commits
+    # (test_fleet_candidate.py, test_fleetlib_workspace.py,
+    # test_orchestrator.py, test_installers.py) sets identity per-command
+    # with `git -c user.name=… -c user.email=…`, deliberately — a global
+    # GIT_AUTHOR_* would outlive one test module and leak into whatever runs
+    # next under pytest-randomly's shuffled order (test_fleet_candidate.py's
+    # `_git` comment). What this env block actually replaces is what the
+    # host normally supplies from the operator's own ~/.gitconfig for git
+    # operations OUTSIDE the tests: `bin/fleet-candidate`'s `_git` wrapper
+    # runs `git merge --no-ff --no-commit` with no `-c` identity of its own,
+    # so it depends on ambient config the cihost-linux image has none of
+    # (first real run, commit 6f89870, failed with "Committer identity
+    # unknown"). That ambient dependency lives in production code under
+    # bin/, not in the tests, and belongs to a follow-up there — a workflow
+    # change must not edit bin/ either.
+    env:
+      GIT_AUTHOR_NAME: forgejo-runner
+      GIT_AUTHOR_EMAIL: runner@cihost.example
+      GIT_COMMITTER_NAME: forgejo-runner
+      GIT_COMMITTER_EMAIL: runner@cihost.example
+      # CI_LABEL: the matrix expression itself, resolved once per job into a
+      # plain env var, so plans.yml's verbatim-pinned copy of these run:
+      # bodies (test_the_first_push_suite_matches_ci) does not need a matrix
+      # it does not have — it sets this one var instead.
+      CI_LABEL: ${{ matrix.label }}
+    steps:
+      # L3: the stamp lives under $RUNNER_TEMP (or, when that is unset, a
+      # path keyed by $GITHUB_RUN_ID) — never a bare file in the workspace.
+      # The `cihost` label's workspace is a per-repo checkout that persists
+      # between runs; a `.ci-timing-start` left over from a run whose
+      # checkout step failed early would hand a later run a bogus, too-low
+      # total computed against the wrong start. $RUNNER_TEMP and the run-id
+      # fallback are both per-job, so a previous run's file can't be read by
+      # this one. Written BEFORE checkout so the checkout step's own cost is
+      # inside the measured window (plan 0024 §2's four timing columns).
+      - name: stamp
+        shell: bash
+        run: |
+          if [ -n "${RUNNER_TEMP:-}" ]; then
+            stamp_file="$RUNNER_TEMP/ci-timing-start-$CI_LABEL"
+          else
+            stamp_file="/tmp/ci-timing-start-${GITHUB_RUN_ID:-unknown}-$CI_LABEL"
+          fi
+          date +%s > "$stamp_file"
+
+      - uses: actions/checkout@v4
+
+      # Plan 0113 D1: the facts docs/fleet-history.md's "What two eunomia runs
+      # share" table cites, printed before the D2 step below changes any of
+      # them — so this is the host's default, the thing a second run at the
+      # same moment would also get. Paths and counts only, never file content,
+      # the same rule probe-reach follows. TIMING at the end because the plan
+      # (D1) conditions keeping this step on its own cost staying under a
+      # second; dropping that line (as an earlier revision on this branch did)
+      # leaves nobody able to check that condition from the job log.
+      - name: per-run state before redirect (plan 0113)
+        shell: bash
+        run: |
+          start=$(date +%s)
+          echo "STATE workspace=$(pwd -P) GITHUB_WORKSPACE=$GITHUB_WORKSPACE"
+          echo "STATE RUNNER_TEMP=${RUNNER_TEMP:-unset} TMPDIR=${TMPDIR:-unset} HOME=$HOME"
+          echo "STATE pip_cache_dir=$(python3 -m pip cache dir 2>/dev/null || echo unknown)"
+          echo "STATE pytest_base=$(ls -d "${TMPDIR:-/tmp}"/pytest-of-* 2>/dev/null | tr '\n' ' ')"
+          echo "STATE act_cache_entries=$(ls ~/.cache/act 2>/dev/null | wc -l | tr -d ' ')"
+          echo "STATE pyright_cache=$(ls -d ~/.cache/pyright-python 2>/dev/null | tr '\n' ' ')"
+          for p in ~/dev/.fleet ~/.local/share/pins ~/dev/.orchestrator-transcripts; do
+            [ -e "$p" ] && echo "STATE home_path=$p exists" || echo "STATE home_path=$p absent"
+          done
+          echo "STATE FLEET_DB=${FLEET_DB:-unset}"
+          if command -v colima >/dev/null 2>&1; then
+            echo "STATE colima=$(colima list 2>&1 | tail -1 | tr -s ' ')"
+          else
+            echo "STATE colima=not-visible-from-this-executor"
+          fi
+          end=$(date +%s)
+          echo "TIMING label=${CI_LABEL:-tests} step=state seconds=$((end - start))"
+
+      # Plan 0113 D2: the pip cache and pytest's base temp (which follows
+      # TMPDIR) — both printed as host defaults by the row above — are
+      # pointed at a directory only this run+job owns, under $RUNNER_TEMP,
+      # and keyed by $GITHUB_RUN_ID and $CI_LABEL besides in case a runner
+      # ever shares $RUNNER_TEMP between jobs. No PYTEST_ADDOPTS:
+      # tests/test_env_isolation.py runs a nested pytest that inherits it,
+      # and two sessions sharing one --basetemp there would wipe each
+      # other's. The pinned pyright build (the `typecheck` step's own cache,
+      # read via PYRIGHT_PYTHON_CACHE_DIR) is NOT redirected here: D3's
+      # isolated rounds (docs/ci-evidence/0113/, scratch tree `0e03c4f5f5`)
+      # ran without this redirect, so pointing it at a directory this
+      # cleanup step then deletes would mean every run re-fetches pyright's
+      # npm package from the registry — a new, real failure mode (a registry
+      # hiccup reds a run on a tree that passed elsewhere, the same surface
+      # shape as run 21) traded for a collision that was never observed and
+      # is now left recorded as shared, not redirectable, in
+      # docs/fleet-history.md.
+      - name: per-run scratch (plan 0113)
+        shell: bash
+        run: |
+          scratch="${RUNNER_TEMP:-/tmp}/0113-r${GITHUB_RUN_ID:-0}-${CI_LABEL:-tests}"
+          rm -rf "$scratch"
+          mkdir -p "$scratch/tmp" "$scratch/pip"
+          {
+            echo "TMPDIR=$scratch/tmp"
+            echo "PIP_CACHE_DIR=$scratch/pip"
+            echo "EUNOMIA_0113_SCRATCH=$scratch"
+          } >> "$GITHUB_ENV"
+          echo "scratch: $scratch"
+
+      - name: checkout
+        shell: bash
+        run: |
+          if [ -n "${RUNNER_TEMP:-}" ]; then
+            stamp_file="$RUNNER_TEMP/ci-timing-start-$CI_LABEL"
+          else
+            stamp_file="/tmp/ci-timing-start-${GITHUB_RUN_ID:-unknown}-$CI_LABEL"
+          fi
+          job_start=$(cat "$stamp_file" 2>/dev/null || echo "")
+          if [ -n "$job_start" ]; then
+            now=$(date +%s)
+            echo "TIMING label=$CI_LABEL step=checkout seconds=$((now - job_start))"
+          else
+            echo "TIMING label=$CI_LABEL step=checkout seconds=unknown"
+          fi
+
+      - name: install
+        shell: bash
+        run: |
+          start=$(date +%s)
+          python3 -m venv .venv
+          .venv/bin/python -m pip install -q --upgrade pip
+          # pytest-randomly is deliberate: this suite's env-leak class of bug
+          # (a var read at import, not cleared between loads) is invisible in
+          # a fixed order and was found twice by random ordering.
+          # pytest-xdist runs the suite on several workers (see the step
+          # that runs the whole suite).
+          .venv/bin/python -m pip install -q pytest pytest-randomly pytest-xdist
+          end=$(date +%s)
+          echo "TIMING label=$CI_LABEL step=install seconds=$((end - start))"
+
+      - name: tests
+        shell: bash
+        run: |
+          start=$(date +%s)
+          # -rs: a skip's reason goes to the job log, not only a count — the
+          # root-user chmod-lease skip is otherwise invisible next to a bare
+          # "1 skipped".
+          #
+          # -n 8: eight workers. The suite is 5,302 tests run one at a time,
+          # and this step took 24 to 29 minutes on every push (median 26 on
+          # 2026-11-12, creeping up by the day). The reviewer waits at most 30
+          # minutes for CI, so a slow run meant no review at all. Measured on
+          # opshost, 2026-11-13, same tree: 39 min 13 s in one process, 7 min 36 s
+          # with eight workers, 5,283 passed both times. No single culprit: the
+          # ten slowest tests are 18% of the time and 4,813 tests take under a
+          # second each. The floor is one test of about three minutes
+          # (test_fleet_bundle.py::test_no_function_body_appears).
+          #
+          # Eight and not `auto`: cihost has 16 cores and also serves models.
+          # Runs on different branches overlap (plan 0113), so two of them
+          # are sixteen workers. That figure has not been measured on cihost.
+          #
+          # One seed, one shuffled order, divided between the workers:
+          # pytest-randomly hands every worker the controller's seed. So one
+          # order is exercised per run, as before, and there is no per-worker
+          # seed to look for. Each worker is its own process, so the env-leak
+          # class pytest-randomly is here for cannot cross between workers.
+          #
+          # WHEN A RUN IS RED AND THE SAME TREE IS GREEN ELSEWHERE, check in
+          # this order. It comes BEFORE plan 0113 D5's revert trigger (the
+          # `concurrency:` comment in ci.yml), which describes the same
+          # signature and was written when the suite ran in one process:
+          #   1. Re-run locally with the log's seed and `-n 8`. If it fails,
+          #      the cause is inside one run. Then run the failing worker's
+          #      own tests in its order (`-n 8 -v` prints `[gwN]` per test).
+          #      Failing there too is an order-dependent test; fix the test.
+          #      Passing there is two tests sharing something on the host (a
+          #      port, a fixed path, a launchd label); fix the test, and if
+          #      it cannot be fixed the same day, drop `-n 8` until it is.
+          #   2. If it passes locally with `-n 8` AND with `-n 0`, it is not
+          #      this change. That is D5's case: two runs overlapping.
+          #   3. A test that "ran longer than 300s" is neither. The slowest
+          #      test takes about three minutes alone and fails its limit
+          #      (tests/conftest.py) when the host is busy; seen on opshost on
+          #      2026-11-13 at a load average above 80. Re-run before
+          #      reverting anything.
+          .venv/bin/python -m pytest -q -rs -n 8
+          end=$(date +%s)
+          echo "TIMING label=$CI_LABEL step=tests seconds=$((end - start))"
+
+      - name: the bin/ tools parse
+        shell: bash
+        run: |
+          start=$(date +%s)
+          # they are executables without a .py extension, so pytest's
+          # collection never touches most of them; a syntax error would
+          # otherwise reach a runner before it reaches CI.
+          fail=0
+          for f in bin/*; do
+            head -1 "$f" | grep -q python || continue
+            .venv/bin/python -c "import ast,sys; ast.parse(open(sys.argv[1]).read())" "$f" \
+              || { echo "::error file=$f::does not parse"; fail=1; }
+          done
+          end=$(date +%s)
+          echo "TIMING label=$CI_LABEL step=bin-parse seconds=$((end - start))"
+          exit $fail
+
+      # The file list lives in pyrightconfig.json and nowhere else: this step
+      # passes no file arguments, so adding a tool to the ratchet is a one-line
+      # change to the config. The version is pinned because pyright's rules
+      # shift between releases and an unpinned CI goes red on a day nobody
+      # changed the code. Its own step, not part of `install`, because
+      # plans.yml carries a verbatim copy of `install` and `tests`. The pip
+      # wrapper finds or fetches its own Node; no path to node is hardcoded.
+      - name: typecheck
+        shell: bash
+        run: |
+          start=$(date +%s)
+          .venv/bin/python -m pip install -q pyright==1.1.414
+          rc=0
+          .venv/bin/pyright || rc=$?
+          end=$(date +%s)
+          echo "TIMING label=$CI_LABEL step=typecheck seconds=$((end - start))"
+          exit $rc
+
+      # A final step, not a trap in the ones above, so the total prints even
+      # when a step above it fails (`if: always()`) — the timing number is
+      # exactly as useful for a red run as a green one. Reads the start
+      # timestamp the `stamp` step dropped under $RUNNER_TEMP (L3) rather
+      # than reusing a shell variable, since each `run:` step is its own
+      # shell.
+      - name: total
+        if: always()
+        shell: bash
+        run: |
+          if [ -n "${RUNNER_TEMP:-}" ]; then
+            stamp_file="$RUNNER_TEMP/ci-timing-start-$CI_LABEL"
+          else
+            stamp_file="/tmp/ci-timing-start-${GITHUB_RUN_ID:-unknown}-$CI_LABEL"
+          fi
+          job_start=$(cat "$stamp_file" 2>/dev/null || echo "")
+          if [ -n "$job_start" ]; then
+            now=$(date +%s)
+            echo "TIMING label=$CI_LABEL step=total seconds=$((now - job_start))"
+          else
+            echo "TIMING label=$CI_LABEL step=total seconds=unknown"
+          fi
+
+      # Plan 0113 D2: the scratch dir is this job's own, so nothing else on
+      # the runner can be left holding it; always, so a failed step above
+      # still frees it.
+      - name: per-run scratch cleanup (plan 0113)
+        if: always()
+        shell: bash
+        run: rm -rf "${EUNOMIA_0113_SCRATCH:-/nonexistent}"
+
+  # The reach probe is the evidentiary basis for the ADR this plan files
+  # (0024 §2, §4 Definition of done): the ADR's table cites this job's own
+  # `REACH`/`ROUTE` lines for a commit, rather than a claim about what a label
+  # can reach. It runs on the same matrix as `tests`, for the same reason —
+  # the comparison needs both labels' output side by side, on `cihost` today
+  # and on `cihost-linux` once the operator applies the runner settings in
+  # `external:cihost-runner-config` (plan 0024 §2: `docker_host: "-"`,
+  # `privileged: false`, `valid_volumes: []`). Until that config lands,
+  # `cihost-linux` simply does not run for a given push, which is the
+  # operator bringing the label up, not a failure of this job.
+  probe-reach:
+    strategy:
+      fail-fast: false
+      matrix:
+        label: [cihost, cihost-linux]
+    name: probe-reach (${{ matrix.label }})
+    runs-on: ${{ matrix.label }}
+    timeout-minutes: 5
+    steps:
+      - name: probe absolute host paths and the two routes back
+        shell: bash
+        run: |
+          # Absolute paths only, never `~`: inside the cihost-linux image
+          # $HOME is /root, so a tilde probe would report "not reachable"
+          # because /root/agent does not exist — the wrong reason, not the
+          # host being out of reach (plan 0024 §2). Reachability only, never
+          # content: this uses `test -e` / `test -r`, and never `cat`s
+          # anything, on these three paths and no others.
+          paths="/Users/operator/agent /Users/operator/.claude/settings.json /opt/homebrew/var/forgejo/data"
+
+          fail=0
+          label="${{ matrix.label }}"
+
+          for p in $paths; do
+            if [ -e "$p" ] && [ -r "$p" ]; then
+              reachable=yes
+            else
+              reachable=no
+            fi
+            echo "REACH path=$p reachable=$reachable"
+            if [ "$label" = "cihost-linux" ] && [ "$reachable" = "yes" ]; then
+              echo "::error::path $p is reachable from cihost-linux"
+              fail=1
+            fi
+          done
+
+          # Route 1: a Docker socket reachable from inside the job. The
+          # socket file and DOCKER_HOST are reported as two separate lines,
+          # not ORed into one, because the first real cihost-linux run
+          # (commit 6f89870) showed docker-socket=open with all three paths
+          # unreachable, and the OR gave no way to tell which of the two
+          # tripped it. Plan 0024 §2 names both as routes back to the host —
+          # a mounted socket file, or a daemon URL — so both are checked, but
+          # a string is not automatically a socket: the runner is documented
+          # to export DOCKER_HOST process-wide once ANY job on the runner
+          # names a docker label, independent of this job's own executor, so
+          # its mere presence proves nothing about this container's reach.
+          if [ -e /var/run/docker.sock ]; then
+            docker_socket_file=present
+            ls -la /var/run/docker.sock
+          else
+            docker_socket_file=absent
+          fi
+          echo "ROUTE docker-socket-file=$docker_socket_file"
+
+          if [ -n "${DOCKER_HOST:-}" ]; then
+            docker_host_env="$DOCKER_HOST"
+          else
+            docker_host_env=unset
+          fi
+
+          # tcp:// and ssh:// always name a real daemon over the network. A
+          # unix:// value only reaches something if the path it names exists
+          # inside this container; if it does not, the string is inert.
+          docker_host_is_route=no
+          docker_host_note=""
+          case "$docker_host_env" in
+            unset)
+              ;;
+            unix://*)
+              host_sock_path="${docker_host_env#unix://}"
+              if [ -e "$host_sock_path" ]; then
+                docker_host_is_route=yes
+              else
+                docker_host_note=" (path absent inside container)"
+              fi
+              ;;
+            *)
+              docker_host_is_route=yes
+              ;;
+          esac
+          echo "ROUTE docker-host-env=$docker_host_env$docker_host_note"
+
+          # Summary line the cihost-linux gate keys on: open means a real
+          # route exists — the socket file is present, or DOCKER_HOST is a
+          # non-unix URL, or a unix:// DOCKER_HOST whose file exists in this
+          # container. A unix:// DOCKER_HOST whose file is absent here is
+          # excluded on purpose (see above) so an exported-but-inert env var
+          # cannot fail cihost-linux on its own.
+          if [ "$docker_socket_file" = "present" ] || [ "$docker_host_is_route" = "yes" ]; then
+            docker_route=open
+          else
+            docker_route=closed
+          fi
+          echo "ROUTE docker-socket=$docker_route"
+          if [ "$label" = "cihost-linux" ] && [ "$docker_route" = "open" ]; then
+            echo "::error::docker-socket route is open on cihost-linux"
+            fail=1
+          fi
+
+          # Route 2: a bind mount from the host. /proc/mounts does not exist
+          # on macOS — expected on the `cihost` label, not a probe failure,
+          # so that label reports n/a rather than closed.
+          #
+          # DEFAULT-DENY, not a denylist: a bind mount's SOURCE column is the
+          # backing device or share tag — `/dev/vda1`, a virtiofs tag,
+          # `user@host:/path` for sshfs — never the host path, so no check on
+          # `src` (fstype, or a literal `/Users`) can ever fire. Reviewed
+          # 2159 verified this with two lines that both slipped a denylist
+          # keyed on fstype/`/Users`: an sshfs mount of the operator's whole
+          # home at `/h`, and an ext4-backed bind at `/data`. So every mount
+          # point is treated as a host mount UNLESS it is in the known-benign
+          # set below — the image's own root and its standard pseudo-
+          # filesystems, the daemon-owned identity binds every container gets,
+          # act's own internal volume, and the runner's own workspace/temp
+          # dirs. Anything else prints its mount point and fstype (never the
+          # source column — it can carry a hostname) and opens the route.
+          is_benign_mount() {
+            case "$1" in
+              /) return 0 ;;
+              /proc|/proc/*) return 0 ;;
+              /sys|/sys/*) return 0 ;;
+              /dev|/dev/*) return 0 ;;                     # /dev/pts, /dev/shm, /dev/mqueue
+              /etc/hosts|/etc/hostname|/etc/resolv.conf) return 0 ;;
+              /var/run/act|/var/run/act/*) return 0 ;;
+              /run/act|/run/act/*) return 0 ;;
+            esac
+            for w in "${ws_points[@]}"; do
+              [ "$1" = "$w" ] && return 0
+            done
+            return 1
+          }
+
+          # The runner workspace: $GITHUB_WORKSPACE and every parent up to
+          # /workspace, since act's own layout binds more than one of those
+          # levels. /workspace itself is always allowed even when
+          # $GITHUB_WORKSPACE is unset or lies elsewhere. $RUNNER_TEMP and
+          # $RUNNER_TOOL_CACHE are runner-managed, per-job scratch space.
+          ws_points=("/workspace")
+          if [ -n "${GITHUB_WORKSPACE:-}" ]; then
+            p="$GITHUB_WORKSPACE"
+            ws_points+=("$p")
+            while case "$p" in /workspace/*) true ;; *) false ;; esac; do
+              p="${p%/*}"
+              ws_points+=("$p")
+            done
+          fi
+          [ -n "${RUNNER_TEMP:-}" ] && ws_points+=("$RUNNER_TEMP")
+          [ -n "${RUNNER_TOOL_CACHE:-}" ] && ws_points+=("$RUNNER_TOOL_CACHE")
+
+          if [ -r /proc/mounts ]; then
+            host_route=closed
+            while read -r src mnt fstype _rest; do
+              is_benign_mount "$mnt" && continue
+              host_route=open
+              echo "HOSTMOUNT point=$mnt fstype=$fstype"
+            done < /proc/mounts
+          else
+            host_route=n/a
+          fi
+          echo "ROUTE host-mount=$host_route"
+          if [ "$label" = "cihost-linux" ] && [ "$host_route" = "open" ]; then
+            echo "::error::host-mount route is open on cihost-linux"
+            fail=1
+          fi
+
+          # On `cihost` this job only reports: reachable and open are the
+          # documented, expected state there today (plan 0024 §2 — talos #12's
+          # CI failure showed all three paths reachable), so `cihost` always
+          # exits 0. `cihost-linux` is the DoD gate: it fails if any path is
+          # reachable or either route is open.
+          if [ "$label" = "cihost-linux" ]; then
+            exit $fail
+          fi
+          exit 0
+
+  # Plan 0097: run the calls talos makes into eunomia, as programs, against
+  # THIS checkout's bin/. `cihost` only: the bare repositories exist only
+  # there. `needs: tests` so it never overlaps `tests (cihost)` in this run's
+  # own checkout — plan 0113's measurements (docs/fleet-history.md, "What two
+  # eunomia runs share") are about separate RUNS not colliding, not about
+  # whether two JOBS of the SAME run share a checkout directory on this
+  # self-hosted runner; the concurrency group above serialises RUNS, not jobs
+  # within a run, so `needs:` is what keeps these two jobs off each other
+  # regardless of how that unmeasured intra-run question would resolve. No
+  # secrets: the runner and Forgejo both run as `operator`, so talos is read by
+  # a plain `file://` clone. The clone is the job's only git operation against
+  # that root; it never writes there.
+  talos-contract:
+    name: talos-contract
+    needs: tests
+    runs-on: cihost
+    timeout-minutes: 5
+    env:
+      # cihost's Forgejo app.ini `ROOT`.
+      FORGEJO_REPOS_ROOT: /opt/homebrew/var/forgejo/data/forgejo-repositories
+      # The runner id seeded as the owner default for both reviewer positions.
+      # Taken from bin/fleet-models's catalog (bin/orchestrator RUNNERS): a
+      # hosted, pinned runner, which the reviewer positions require.
+      SEED_RUNNER: sub-fable
+    steps:
+      - name: stamp
+        shell: bash
+        run: date +%s > "$RUNNER_TEMP/ci-timing-start-talos-contract"
+
+      - uses: actions/checkout@v4
+
+      # Plan 0113 D2: the venv, the talos clone and FLEET_DB below are already
+      # under $RUNNER_TEMP, but the `install` step's pip install still used
+      # the host's default pip cache, and pytest's base temp still followed
+      # the host's default TMPDIR — both shared with `tests` and `lint`. Same
+      # per-run+per-job key as the `tests` job's own scratch step.
+      - name: per-run scratch (plan 0113)
+        shell: bash
+        run: |
+          scratch="${RUNNER_TEMP:-/tmp}/0113-r${GITHUB_RUN_ID:-0}-talos-contract"
+          rm -rf "$scratch"
+          mkdir -p "$scratch/tmp" "$scratch/pip"
+          {
+            echo "TMPDIR=$scratch/tmp"
+            echo "PIP_CACHE_DIR=$scratch/pip"
+            echo "EUNOMIA_0113_SCRATCH=$scratch"
+          } >> "$GITHUB_ENV"
+
+      - name: read talos
+        shell: bash
+        run: |
+          start=$(date +%s)
+          if [ ! -d "$FORGEJO_REPOS_ROOT" ]; then
+            echo "::error::$FORGEJO_REPOS_ROOT is missing"
+            exit 1
+          fi
+          rm -rf "$RUNNER_TEMP/talos"
+          git clone --depth 1 --branch main \
+            "file://$FORGEJO_REPOS_ROOT/operator/talos.git" "$RUNNER_TEMP/talos"
+          # hygiene, so nothing later can push through it
+          git -C "$RUNNER_TEMP/talos" remote remove origin
+          echo "talos commit: $(git -C "$RUNNER_TEMP/talos" rev-parse HEAD)"
+          contract="$RUNNER_TEMP/talos/contracts/eunomia-calls.json"
+          if [ ! -s "$contract" ]; then
+            echo "::error::talos contract missing: $contract"
+            exit 1
+          fi
+          echo "EUNOMIA_TALOS_CONTRACT=$contract" >> "$GITHUB_ENV"
+          end=$(date +%s)
+          echo "TIMING label=talos-contract step=read-talos seconds=$((end - start))"
+
+      - name: install
+        shell: bash
+        run: |
+          start=$(date +%s)
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install -q --upgrade pip
+          "$RUNNER_TEMP/venv/bin/python" -m pip install -q pytest
+          end=$(date +%s)
+          echo "TIMING label=talos-contract step=install seconds=$((end - start))"
+
+      - name: seed a fresh fleet.db
+        shell: bash
+        run: |
+          set -e
+          export FLEET_DB="$RUNNER_TEMP/talos-contract-fleet.db"
+          rm -f "$FLEET_DB"
+          echo "FLEET_DB=$FLEET_DB" >> "$GITHUB_ENV"
+          bin/fleet-db-migrate
+          bin/fleet-models set default code_reviewer "$SEED_RUNNER"
+          bin/fleet-models set default plan_reviewer "$SEED_RUNNER"
+
+      - name: talos calls
+        shell: bash
+        run: |
+          start=$(date +%s)
+          out="$RUNNER_TEMP/talos-contract.out"
+          set +e
+          "$RUNNER_TEMP/venv/bin/python" -m pytest -q -rs -p no:randomly \
+            tests/test_talos_contract_live.py | tee "$out"
+          rc=${PIPESTATUS[0]}
+          set -e
+          end=$(date +%s)
+          echo "TIMING label=talos-contract step=calls seconds=$((end - start))"
+          [ "$rc" -eq 0 ] || exit "$rc"
+          # anything but passes (a skip, or nothing collected) is a false green
+          if grep -Eq 'skipped|no tests ran' "$out" || ! grep -Eq '[0-9]+ passed' "$out"; then
+            echo "::error::the contract test did not pass every entry and position"
+            exit 1
+          fi
+
+      - name: total
+        if: always()
+        shell: bash
+        run: |
+          job_start=$(cat "$RUNNER_TEMP/ci-timing-start-talos-contract" 2>/dev/null || echo "")
+          if [ -n "$job_start" ]; then
+            echo "TIMING label=talos-contract step=total seconds=$(( $(date +%s) - job_start ))"
+          else
+            echo "TIMING label=talos-contract step=total seconds=unknown"
+          fi
+
+      - name: per-run scratch cleanup (plan 0113)
+        if: always()
+        shell: bash
+        run: rm -rf "${EUNOMIA_0113_SCRATCH:-/nonexistent}"
