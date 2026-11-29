@@ -1,6 +1,6 @@
 ---
 id: 0220-a-triaged-followup-is-decided-and-fixed-from-one-place
-status: ready
+status: abandoned
 repo: operator/eunomia
 zone: public
 tier: 2
@@ -23,6 +23,10 @@ depends_on:
 ---
 
 # A triaged follow-up is decided, and fixed, from one place
+
+> **Abandoned (owner, 2026-11-16).** Its build, #1502, failed five review rounds on
+> its size. Re-landed as plan 0241 (decisions recorded and acted on, and the
+> API). A `fix` filing a plan PR is a later plan.
 
 ## 1. Goal
 
