@@ -58,8 +58,11 @@ Principle 3).
 | body over 1 MiB (declared or actual) | 413 |
 | no secret loaded | 503 |
 | missing or wrong signature | 401 |
-| not a push to a watched `main` | 204 |
-| accepted; dirty flag set | 202 |
+| not a push to a watched `main`, and not a recognised `pull_request` action for an enrolled repo | 204 |
+| push accepted; dirty flag set | 202 |
+| `pull_request` accepted; a `plan_review_job` row is persisted | 202 |
+| `pull_request` action matched an enrolled repo, but the pull request is currently draft, closed, or merged | 204 |
+| `pull_request` action matched, but the pull request or the queue database could not be read | 503 |
 
 Only the delivery id, the repository and the outcome code are logged — never
 a header value or the body.
@@ -94,6 +97,138 @@ a recompute that raised and was logged — is a refusal to START or a logged
 (`fleet-depsd` simply does not run) or self-heals on the next pass (a
 recompute that raised this cycle tries again next poll). Only the condition
 above is silent otherwise, which is why it is the one that pages.
+
+## PR lifecycle deliveries: queueing a plan review (plan 0189)
+
+`POST /webhook/forgejo` also answers a `pull_request` event, beside the
+`push` handling above, through the SAME signature check. A delivery whose
+`action` is one of `opened`, `reopened`, `synchronize`, `synchronized`, or
+`ready_for_review`, for a repository listed in `config/repos.conf` (any
+entry, not only a `dispatch` one — the same registry `bin/fleet-plan-review`'s
+own `_enrolled()` reads), reads that pull request's CURRENT head from the
+forge — **never trusted from the delivery's own `head` field**. If that
+read shows the pull request currently draft, closed, or merged, nothing is
+written and the delivery answers `204`: writing a row that `_dispatch_one`
+would only terminal-fence `skipped` a moment later would plant a dead end
+at that exact head, since plan 0188's `_enqueue()` is idempotent on
+`(repo, pr, head_sha)` — a LATER delivery for the identical head (the same
+PR taken out of draft, or reopened, with no new commit) would then find
+that `skipped` row and queue nothing, forever. Checking first closes
+exactly this one path to that dead end — the webhook handler's OWN write.
+It does not close a narrower, independent path to the same dead end: the
+PR closing (or `_dispatch_one` otherwise skipping it) AFTER this handler
+has already written a `queued` row but BEFORE `bin/fleet-plan-review`'s
+worker claims it. `bin/fleet-plan-review` is not in plan 0189's `paths:`,
+so that claim-time race is a residual gap in plan 0188's own worker, not
+something this check reaches — see `bin/fleet-depsd`'s own
+`_enqueue_plan_review` docstring. Otherwise the job is persisted through
+`bin/fleet-plan-review`'s existing queue (plan 0188's `_enqueue()`) before
+answering `202`. Any other action, an unenrolled repository, or a pull
+request the forge cannot currently read answers `204` (ignored) or `503`
+(the pull request or the queue database could not be read) — never `202`
+for a delivery nothing was written for. Whether the deployed Forgejo
+itself redelivers a non-2xx response has not been confirmed (see
+"Enrolling `pull_request` deliveries" below); the actual recovery for a
+`503` or a dropped delivery alike is the reconciliation sweep below, which
+finds the same pull request again on its own cadence regardless of
+whether anything redelivers.
+
+Because the head is always read fresh, a replayed or out-of-order delivery
+for one pull request collapses to exactly one row for whatever the forge
+says the head actually is when each is handled — the delivery's own
+ordering never matters. A genuine head move between two deliveries is not
+collapsed: it is the ordinary case plan 0188's `superseded` state exists
+for.
+
+**Nothing here dispatches a review.** Persisting the job only sets
+`review_dirty`, which wakes the resident service's own worker loop, below
+— no model call, and no forge call beyond the one head read, happens on the
+HTTP handler's own thread.
+
+### Enrolling `pull_request` deliveries — what the owner must confirm first
+
+The `action` allowlist above is **provisional**. No delivery from the
+deployed Forgejo instance has been captured to confirm it: doing so means
+subscribing a hook to `pull_request` events, which is outside what an
+implementer session may do (repository webhook configuration is a
+protected action). Forgejo is a Gitea fork, and Gitea's own webhook struct
+names a push onto an open pull request's branch `synchronized`
+(`api.HookIssueSynchronized`), not GitHub's `synchronize` — both spellings
+are accepted so neither lineage's naming silently drops the trigger, but
+this has not been checked against `forge.example` itself.
+
+Before subscribing a production hook to `pull_request`:
+
+1. Add the event to one hook (a scratch repository is safest) and open,
+   reopen, push to, or take a draft pull request out of draft there.
+2. Read that hook's own delivery history (Forgejo's hook management UI, or
+   `GET /repos/{owner}/{repo}/hooks/{id}/history` with a token that has
+   admin rights on the repository — `fetch-forgejo-token.sh`'s implbot PAT
+   does not) and record the exact `action` string(s) seen.
+3. If any differ from `_PR_LIFECYCLE_ACTIONS` in `bin/fleet-depsd`, open a
+   follow-up PR narrowing or widening that set before relying on it in
+   production — the reconciliation sweep below is the backstop that keeps
+   recovering plan-filing reviews in the meantime, action names aside.
+4. Only then add `pull_request` to the repositories' webhook `events` list
+   (the existing Forgejo hook management workflow this service's `push`
+   subscription already uses — no new Hosttools capability is needed: the
+   route, the secret, and the signature check are all already in place for
+   `push`).
+
+Until step 4, this path runs on the reconciliation sweep alone.
+
+## Reconciling, and the bounded worker wake (plan 0189)
+
+`serve` (resident) runs a second loop, on its own thread — deliberately
+separate from the one that triggers `recompute()` on a push, so a slow or
+waiting review can never delay dependency processing. Each pass:
+
+1. **Reconciles** a bounded slice of the enrolled registry: up to three
+   repositories (a resumable cursor, `plan_review_reconcile_cursor`, so a
+   large registry is covered over several passes rather than one burst),
+   up to ten open pull requests each. Each pull request's changed-file list
+   is classified the same way `bin/fleet-plan-review` itself does
+   (`reviewer_position`); only a plan-only one is enqueued. `_enqueue`'s own
+   idempotence on `(repo, pr, head_sha)` means a pull request whose current
+   head already has any row — done, held, queued, whatever — costs one
+   no-op write, which is what "exclude completed current heads" comes down
+   to.
+2. **Drains a bounded worker pass**: `bin/fleet-plan-review`'s own
+   `_claim_jobs()`/`_dispatch_one()`, claiming at most three ready jobs.
+   This is the same claim and dispatch path `fleet-plan-review worker`
+   itself runs — never a restated one — including Mopsus's retry-slot
+   coordination and Talos's standing-review check described in
+   `docs/plan-review-dispatch.md`. Resolves `bin/fleet-plan-review`'s own
+   `_forge()` BEFORE claiming anything, the same ordering `cmd_worker`
+   itself uses and for the same reason: a token-helper failure there is a
+   `sys.exit()`, raised as `SystemExit`, which no `except Exception` below
+   it catches — resolving it first means that failure costs this pass zero
+   claimed jobs and one `WARN`, not a daemon thread that dies mid-claim and
+   never runs again while the service keeps reporting healthy.
+
+The pass runs when `review_dirty` is set (a persisted `pull_request`
+delivery, or start-up) or `FLEET_DEPSD_POLL` has elapsed since the last
+one — the same cadence and the same "a trigger only sets a flag" shape
+`recompute()` already uses, so this alone recovers a missed delivery
+eventually, with no webhook installed at all.
+
+A dispatch inside this pass can run for several minutes
+(`bin/fleet-plan-review`'s own `DISPATCH_TIMEOUT`, 2400s). Because this runs
+on its own thread, that time never delays the recompute loop's own push
+processing or lease heartbeat.
+
+**What this does not newly solve.** `bin/fleet-plan-review`'s own module
+docstring ("Automatic dispatch") proved its coordination contracts safe for
+an on-demand, human- or script-decided run, and named three callers that
+remain uncoordinated with it: a hand-run `dispatch-review.py`, the
+orchestrator's own first-attempt review loop for a PR it owns, and a
+resumed orchestrator session reached through Mopsus's `kind="plan"` retry.
+Running the SAME worker on a schedule here does not close those — it only
+means the window in which they can race is now open whenever this service
+is, not only when someone remembers to run `fleet-plan-review worker` by
+hand. The claim-fencing, the retry-slot, and the pre/post-dispatch
+reconciliation `_dispatch_one` already does are the only protection against
+them, same as before.
 
 ## The read and attest API
 

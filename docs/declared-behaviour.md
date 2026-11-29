@@ -641,6 +641,23 @@ repository's main moves or the owner attests a slug. Subcommands:
 `attest` or `revoke` subcommand, and no library function writes
 `dependency_attestation` outside `serve`'s own authenticated POST/DELETE.
 
+Plan 0189 extends `serve`'s own `POST /webhook/forgejo` (the same signed
+route plan 0181's `push` handling already answers) with a `pull_request`
+branch: a lifecycle delivery (opened, reopened, a push onto the PR's own
+branch, or taking it out of draft) persists a `plan_review_job` row
+through plan 0188's existing `bin/fleet-plan-review` queue — reading the
+pull request's CURRENT head from the forge, never trusted from the
+delivery's own `head` field — before answering `202`, and never dispatches
+one itself. `serve` (resident) runs a SECOND worker loop, on its own
+thread, that reconciles a bounded slice of
+the enrolled registry (a resumable cursor in `fleet.db`, recovering a
+missed delivery) and then claims and dispatches a bounded worker pass
+through `bin/fleet-plan-review`'s own `_claim_jobs()`/`_dispatch_one()` —
+never a restated claim or dispatch path. This loop is deliberately separate
+from the one that triggers `recompute()`, so a slow or waiting review can
+never delay push processing. See docs/depsd.md and
+docs/plan-review-dispatch.md.
+
 **Exit codes.**
 - `0`: `attestations` printed its listing; `serve --once` completed one
   `recompute()` pass; `serve` (resident) returning after a clean shutdown.
@@ -671,13 +688,31 @@ repository's main moves or the owner attests a slug. Subcommands:
 - `serve` (resident) takes a `service` lease on `<host>:fleet-depsd`, keyed
   by this machine's hostname (never `FLEET_DEPSD_BIND`'s address), and
   heartbeats it; releases it on SIGTERM.
+- Plan 0189: a signed `pull_request` delivery whose `action` is one this
+  file treats as lifecycle-worthy, for an enrolled repository, writes one
+  `plan_review_job`/`plan_review_job_change` row pair — through
+  `bin/fleet-plan-review`'s own `_enqueue()`, the one writer plan 0188
+  already established, never a second one here. `serve` (resident) also
+  owns `plan_review_reconcile_cursor` outright (one row, advanced one
+  bounded slice of the enrolled registry per pass) and, through
+  `bin/fleet-plan-review`'s own `_claim_jobs()`/`_dispatch_one()`, claims
+  and may dispatch plan-review jobs the same way that file's own `worker`
+  subcommand does — this file adds no second writer of `plan_review_job`
+  either.
+- Forge: beyond `recompute()`'s own reads, a `pull_request` delivery reads
+  the pull request once (its current head); the reconciliation pass lists
+  a bounded page of each chosen repository's open pull requests and their
+  changed-file lists; a dispatched job may post a plan review to the pull
+  request under the fleet's existing reviewer identity, exactly as
+  `bin/fleet-plan-review worker` posting one itself would.
 - Stdout: `attestations` prints one line per attested slug (slug, latest
   actor, note) or the `--json` array, and `no dependency_attestation rows`
   when the table is empty; `serve --once` prints the holds and wakes it
   recorded (or, with `--dry-run`, would have); `serve` (resident) prints one
   line per webhook delivery (its id, the repository and the outcome code —
-  never a header or the body) and one per refused attestation write (the
-  peer address only).
+  never a header or the body), one per refused attestation write (the
+  peer address only), and one per bounded worker pass that claimed at least
+  one plan-review job (how many, and how many completed without raising).
 
 ### bin/fleet-drift
 

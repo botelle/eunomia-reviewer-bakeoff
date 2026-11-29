@@ -4,12 +4,17 @@ dependency (plan 0180), and (plan 0181) the resident service that re-checks
 every held plan when a watched repository's `main` moves or the owner attests
 an `external:`.
 
-THIS PROGRAM'S ONLY WRITE PATHS are `serve`'s authenticated POST and DELETE
+THIS PROGRAM'S WRITE PATHS are `serve`'s authenticated POST and DELETE
 (the owner decided this, 2026-11-02 — a CLI here could not tell the owner from
 a dispatched agent, since `bin/orchestrator`'s `_ENV_ALLOW` strips
-`EUNOMIA_SESSION`) and `serve`'s own `recompute()`, which owns
-`dependency_hold` and `dependency_scan` outright. There is no `attest` or
-`revoke` subcommand.
+`EUNOMIA_SESSION`), `serve`'s own `recompute()`, which owns
+`dependency_hold` and `dependency_scan` outright, and — plan 0189 — the
+`pull_request` webhook handler and the resident review loop, which write
+only through `bin/fleet-plan-review`'s own `_enqueue()`/`_claim_jobs()`/
+`_dispatch_one()`/`_fenced()` (never a restated writer of `plan_review_job`/
+`plan_review_job_change`) plus this file's own `plan_review_reconcile_cursor`
+row, the resumable cursor `_reconcile_plan_reviews` advances. There is no
+`attest` or `revoke` subcommand.
 
   fleet-depsd attestations [--json]      every attested slug, read-only
   fleet-depsd serve                      the resident service (plan 0181)
@@ -54,6 +59,22 @@ _watch_loader = importlib.machinery.SourceFileLoader("fleet_watch_lib", str(BIN 
 _watch_spec = importlib.util.spec_from_loader("fleet_watch_lib", _watch_loader)
 watch = importlib.util.module_from_spec(_watch_spec)
 _watch_loader.exec_module(watch)
+
+# bin/fleet-plan-review, loaded the same way and for the same reason as
+# `watch` above — plan 0189's lease is THIS file, not that one, and its own
+# queue entry point (`_enqueue`, `_connect`, `_forge`, `_claim_jobs`,
+# `_dispatch_one`, `_fenced`, `changed_paths_for_position`,
+# `reviewer_position`, `_enrolled`, `fleet_repo`, `DEFAULT_CLAIM_TTL`) is
+# reused exactly as plan 0188 left it (Boundaries/Deliverables: "reuse the
+# worker entry point"). Eager, like `watch`, not lazy like that module's own
+# `_orch_mod()` — importing it alone costs nothing: it has no module-level
+# import of `bin/orchestrator`/`bin/mopsus`, exactly the reasoning its own
+# docstring gives for why those two ARE lazy.
+_planreview_loader = importlib.machinery.SourceFileLoader(
+    "fleet_plan_review_lib", str(BIN / "fleet-plan-review"))
+_planreview_spec = importlib.util.spec_from_loader("fleet_plan_review_lib", _planreview_loader)
+planreview = importlib.util.module_from_spec(_planreview_spec)
+_planreview_loader.exec_module(planreview)
 
 DB = os.path.expanduser(os.environ.get("FLEET_DB", str(lib.fleet_dir() / "fleet.db")))
 
@@ -105,6 +126,22 @@ CREATE TABLE IF NOT EXISTS dependency_scan (
   scanned_at  REAL NOT NULL,
   ok          INTEGER NOT NULL,
   detail      TEXT,
+  created_at  REAL NOT NULL,
+  updated_at  REAL NOT NULL
+);
+
+-- Plan 0189 D2: the resumable cursor the reconciliation sweep advances
+-- across the enrolled registry, one bounded slice per pass, so recovering a
+-- missed `pull_request` delivery never means walking every repo's every
+-- open PR in one burst (Deliverables: "avoid flooding the queue on initial
+-- enrollment"). One row (`id='default'`). Derived-tier in spirit — losing
+-- it merely restarts the walk from the registry's first repo, re-visiting
+-- ground `_enqueue`'s own idempotence already makes free — but it is NOT
+-- rebuilt by `recompute()`, so it gets its own row rather than living in
+-- `dependency_scan`.
+CREATE TABLE IF NOT EXISTS plan_review_reconcile_cursor (
+  id          TEXT NOT NULL PRIMARY KEY,
+  repo_index  INTEGER NOT NULL,
   created_at  REAL NOT NULL,
   updated_at  REAL NOT NULL
 );
@@ -389,6 +426,271 @@ def api_healthz(ctx):
             "last_scan": row[0] if row and row[0] is not None else None}
 
 
+# -------------------------------------------------------------- plan 0189
+
+# A `pull_request` delivery's `action` this route treats as "worth an
+# enqueue attempt". PROVISIONAL: capturing a real delivery from the deployed
+# Forgejo means subscribing a hook to `pull_request` first, which is an
+# owner rollout step (docs/depsd.md), not something an implementer session
+# may do — repository webhook configuration is outside this session's
+# permitted actions. Forgejo is a Gitea fork, and Gitea's own webhook struct
+# names a push onto an open PR's branch `synchronized` (api.HookIssueSynchronized),
+# not GitHub's `synchronize` — both spellings are accepted here so neither
+# lineage's naming silently drops the trigger. `opened`/`reopened` are common
+# to both. `ready_for_review` (Gitea's own name for taking a PR out of draft,
+# `api.HookIssuePullRequestReadyForReview`) is included for the same reason
+# `_enqueue_plan_review`'s own docstring already names it: draft and open/
+# closed are exactly the two attributes that can flip at the SAME head sha
+# with no new commit, and a delivery for that exact transition is the one
+# this filter exists to catch, not just `reopened`. Confirm the real
+# string(s) against a captured delivery before relying on this filter in
+# production, and narrow or widen this set in a follow-up commit if the
+# deployed instance disagrees (docs/depsd.md, "Enrolling pull_request
+# deliveries").
+_PR_LIFECYCLE_ACTIONS = frozenset({
+    "opened", "reopened", "synchronize", "synchronized", "ready_for_review"})
+
+# Bounded per reconciliation pass (D2: "avoid flooding the queue on initial
+# enrollment"). Modest on purpose: this is a backstop for a MISSED delivery,
+# not the primary path, and `_enqueue`'s own idempotence means a repeated
+# pass over the same PR costs one no-op write, never a duplicate job.
+_RECONCILE_REPOS_PER_PASS = 3
+_RECONCILE_PRS_PER_REPO = 10
+_RECONCILE_CURSOR_ID = "default"
+
+# The worker wake's own claim size — independent of, and smaller than,
+# `fleet-plan-review worker`'s own `--limit` default (5): this runs
+# unattended, on a schedule, where that command's own module docstring
+# (plan 0188, "Automatic dispatch") only proved its coordination contracts
+# safe for an ON-DEMAND, human- or script-decided run. A smaller bound
+# here keeps any one pass's exposure to the uncovered races it documents
+# (a hand-run dispatch, the orchestrator's own first-attempt review loop,
+# a resumed `kind="plan"` retry) to a few jobs, never the whole queue.
+_REVIEW_WORKER_LIMIT = 3
+
+
+def _reconcile_cursor(con):
+    row = con.execute(
+        "SELECT repo_index FROM plan_review_reconcile_cursor WHERE id=?",
+        (_RECONCILE_CURSOR_ID,)).fetchone()
+    return row[0] if row else 0
+
+
+def _save_reconcile_cursor(con, repo_index):
+    now = time.time()
+    con.execute(
+        "INSERT INTO plan_review_reconcile_cursor (id, repo_index, created_at, "
+        "updated_at) VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
+        "repo_index=excluded.repo_index, updated_at=excluded.updated_at",
+        (_RECONCILE_CURSOR_ID, repo_index, now, now))
+    con.commit()
+
+
+_ENQUEUE_QUEUED = "queued"             # a job is persisted — wake the review thread
+_ENQUEUE_INELIGIBLE = "ineligible"     # draft/closed/merged — correctly nothing to queue
+_ENQUEUE_UNAVAILABLE = "unavailable"   # the forge or the db refused — retry the delivery
+
+
+def _enqueue_plan_review(db_path, repo, pr_number, actor, reason):
+    """Persist a `plan_review_job` row for `repo`#`pr_number`'s CURRENT head,
+    read fresh from the forge through plan 0188's own `_forge()`/`_enqueue()`
+    — never trusted from a webhook payload's own `head` field. Boundaries:
+    "the payload is a trigger, never a fact" (0181 D2, restated here for
+    pull_request deliveries) — this is also what makes a wrong or stale
+    `head` field in the payload harmless, so this file never needs to prove
+    the payload's own head semantics to be correct, only its `action`
+    filter.
+
+    Refuses to write a row at all when the PR is currently a draft, closed
+    or merged — checked HERE, before any write, rather than left for
+    `_dispatch_one` to terminal-fence as `skipped` once claimed. Draft and
+    open/closed are exactly the two attributes that can flip at the SAME
+    head sha with no new commit (`ready_for_review`, `reopened`): `_enqueue`
+    is idempotent on (repo, pr, head_sha) (plan 0188), so a `skipped` row
+    already on file for that head would make a LATER, now-eligible delivery
+    for that identical head a silent no-op forever — `_claim_jobs` never
+    reclaims a `skipped` row. Checking first closes exactly ONE path to
+    that dead end: this function's OWN write. It does not, and cannot by
+    itself, close a second, narrower path to the same dead end — the PR
+    closing (or the forge otherwise making it ineligible) AFTER a `queued`
+    row already exists here but BEFORE `bin/fleet-plan-review`'s worker
+    claims it: that worker re-reads the forge on claim under the identical
+    rule and terminal-fences `skipped` itself, and a later same-head
+    reopen then finds `_enqueue` returning that existing `skipped` row
+    unchanged. `bin/fleet-plan-review` is not in this plan's `paths:`, so
+    that claim-time race is recorded here, not solved — the same way
+    `docs/plan-review-dispatch.md`'s "Why no launchd unit" records races
+    this plan accepts rather than closes.
+
+    Returns `_ENQUEUE_QUEUED` once the row is committed; `_ENQUEUE_INELIGIBLE`
+    when the PR is confirmed draft, closed or merged (correctly nothing to
+    queue, and nothing to retry either); `_ENQUEUE_UNAVAILABLE` if the forge
+    or the database could not be reached, so the caller answers Forgejo with
+    something other than a `202` for a delivery nothing was written for.
+    Whether the deployed Forgejo itself redelivers a non-2xx response is
+    unconfirmed (docs/depsd.md) — the actual recovery for a delivery
+    answered this way is `_reconcile_plan_reviews`'s own sweep, which finds
+    the same pull request again on its own cadence whether or not anything
+    redelivers."""
+    try:
+        forge = planreview._forge()
+    except SystemExit as e:
+        warn(f"plan-review enqueue: forge unavailable ({e})")
+        return _ENQUEUE_UNAVAILABLE
+    st, pr_body = forge.get_pull(repo, pr_number)
+    if st != 200 or not isinstance(pr_body, dict):
+        warn(f"plan-review enqueue: {repo}#{pr_number} unreadable (status {st})")
+        return _ENQUEUE_UNAVAILABLE
+    if pr_body.get("state") != "open" or pr_body.get("merged") or pr_body.get("draft"):
+        return _ENQUEUE_INELIGIBLE
+    head_sha = ((pr_body.get("head") or {}).get("sha")) or None
+    if not head_sha:
+        warn(f"plan-review enqueue: {repo}#{pr_number} has no readable head sha")
+        return _ENQUEUE_UNAVAILABLE
+    try:
+        con = planreview._connect(db_path)
+        try:
+            planreview._enqueue(con, repo, pr_number, head_sha, actor=actor, reason=reason)
+        finally:
+            con.close()
+    except sqlite3.Error as e:
+        warn(f"plan-review enqueue: {repo}#{pr_number} could not be persisted "
+             f"({e.__class__.__name__}: {e})")
+        return _ENQUEUE_UNAVAILABLE
+    return _ENQUEUE_QUEUED
+
+
+def _reconcile_plan_reviews(db_path, repos_per_pass=_RECONCILE_REPOS_PER_PASS,
+                            prs_per_repo=_RECONCILE_PRS_PER_REPO):
+    """Plan 0189 D2: the backstop for a missed `pull_request` delivery.
+    Walks a BOUNDED slice of the enrolled registry each pass — never the
+    whole thing at once — advancing a cursor persisted in `fleet.db`
+    (`plan_review_reconcile_cursor`) so the walk resumes where the last
+    pass left off rather than restarting, and so enrolling a backlog of
+    open plan PRs cannot flood the queue with one burst of forge reads.
+
+    "Exclude completed current heads" is `_enqueue`'s own idempotence on
+    `(repo, pr, head_sha)` (plan 0188): a PR whose current head already has
+    ANY row — `done`, `held`, `claimed`, or still `queued` — is a no-op
+    write here, never a duplicate job. Only a PR whose eligible, plan-only
+    change has no row at all for its current head gets a fresh one."""
+    repos_listed, _errs, _kept = planreview.fleet_repo.read_conf()
+    all_repos = sorted(repos_listed) if repos_listed else []
+    if not all_repos:
+        return
+    try:
+        forge = planreview._forge()
+    except SystemExit as e:
+        warn(f"plan-review reconcile: forge unavailable ({e})")
+        return
+    cur_con = _connect_rw(db_path)
+    try:
+        start = _reconcile_cursor(cur_con) % len(all_repos)
+        n = min(repos_per_pass, len(all_repos))
+        chosen = [all_repos[(start + i) % len(all_repos)] for i in range(n)]
+        _save_reconcile_cursor(cur_con, (start + n) % len(all_repos))
+    finally:
+        cur_con.close()
+    job_con = planreview._connect(db_path)
+    try:
+        for repo in chosen:
+            st, prs = forge.list_pulls(repo, state="open", limit=prs_per_repo)
+            if st != 200 or not isinstance(prs, list):
+                continue
+            for pr in prs[:prs_per_repo]:
+                if not isinstance(pr, dict) or pr.get("draft"):
+                    continue
+                number = pr.get("number")
+                head_sha = ((pr.get("head") or {}).get("sha")) or None
+                if not number or not head_sha:
+                    continue
+                paths, complete, _reason = planreview.changed_paths_for_position(
+                    forge, repo, number)
+                if not complete or planreview.reviewer_position(paths) != "plan_reviewer":
+                    continue
+                planreview._enqueue(
+                    job_con, repo, number, head_sha, actor="fleet-depsd",
+                    reason="reconcile: recovering a possibly missed delivery")
+    finally:
+        job_con.close()
+
+
+def _run_plan_review_worker(db_path, limit=_REVIEW_WORKER_LIMIT):
+    """Plan 0189 D2: the bounded worker wake. Calls straight into plan
+    0188's own `_claim_jobs()`/`_dispatch_one()` — the exact functions
+    `fleet-plan-review worker`'s own entry point calls — never a restated
+    claim or a second dispatch path. Exceptions are handled the same way
+    `cmd_worker` handles them: released back to `held`, fenced to this
+    holder, so one job's failure never strands the rest of the claimed
+    batch.
+
+    Claims ONE job at a time, immediately before dispatching it, rather
+    than claiming up to `limit` jobs in one batch and then dispatching
+    them in sequence. `DEFAULT_CLAIM_TTL` (`DISPATCH_TIMEOUT` + 600s) is
+    sized for exactly one in-flight dispatch's own headroom (its own
+    comment: "covers the forge reads `_dispatch_one` makes before it ever
+    reaches that call") — never for `limit` of them run back to back. A
+    batch claim of `limit=3` jobs, dispatched one after another, can run
+    up to 3 * `DISPATCH_TIMEOUT` (7200s) past the FIRST claim, while every
+    job's `claimed_at` is stamped at that same first moment: the second and
+    third jobs' claims go stale (past the 3000s TTL) while this worker is
+    still legitimately, sequentially working through them, and a
+    concurrent hand-run `fleet-plan-review worker` would then read them as
+    abandoned and reclaim them out from under this one. Claiming
+    immediately before each dispatch keeps every job's `claimed_at` fresh
+    relative to its own dispatch, so the TTL's one-dispatch margin holds
+    regardless of how many jobs this pass works through.
+
+    Resolves `planreview._forge()` BEFORE claiming anything — exactly
+    `cmd_worker`'s own ordering and its own stated reason (bin/fleet-plan-review:
+    "a token failure here must not strand jobs this process already claimed,
+    unworked, for the full `--claim-ttl`"). Without this, a token-helper
+    failure surfaces as `_forge()`'s own `sys.exit()` raised from inside
+    `_dispatch_one()` — a `SystemExit`, a `BaseException`. Caught here, once,
+    before any claim: the jobs claimed below are jobs this worker can
+    actually attempt.
+
+    Every per-job dispatch is wrapped in `except BaseException`, not
+    `except Exception`: `_dispatch_one` is loaded from `bin/fleet-plan-review`
+    and calls through it into `bin/orchestrator`/`bin/mopsus`, and nothing
+    guarantees every `sys.exit()` reachable from there is the one already
+    guarded above (`_forge()`'s own). An uncaught `SystemExit` from ANY of
+    those calls is a `BaseException` no `except Exception` stops — it would
+    propagate out of this daemon thread (via `_review_loop`'s own call to
+    this function) and kill it silently, stopping every future
+    reconciliation and worker pass on this resident service while
+    `/healthz` keeps reporting healthy and the webhook route keeps
+    answering `202`. `_review_loop` itself catches `BaseException` around
+    this call too, so a `SystemExit` raised here — before a job is even
+    claimed, or after `_claim_jobs` itself raises — still cannot kill the
+    thread."""
+    try:
+        planreview._forge()
+    except SystemExit as e:
+        warn(f"plan-review worker: forge unavailable ({e}) — "
+             "claiming no jobs this pass")
+        return
+    con = planreview._connect(db_path)
+    holder = f"fleet-depsd:{os.getpid()}"
+    claimed = 0
+    done = 0
+    while claimed < limit:
+        jobs = planreview._claim_jobs(con, holder, 1, planreview.DEFAULT_CLAIM_TTL)
+        if not jobs:
+            break
+        job = jobs[0]
+        claimed += 1
+        try:
+            planreview._dispatch_one(con, job, holder)
+            done += 1
+        except BaseException as e:                          # noqa: BLE001
+            planreview._fenced(con, job, holder, "held", "hold",
+                               f"the worker raised {e.__class__.__name__}: {e}")
+    if claimed:
+        print(f"fleet-depsd: plan-review worker claimed {claimed} job(s), "
+              f"{done} completed without raising")
+
+
 # ------------------------------------------------------------------- D2/D3
 
 _MAX_WEBHOOK_BODY = 1024 * 1024   # 1 MiB (Boundaries: read at most this much)
@@ -439,6 +741,13 @@ class _Ctx:
         self.secret = None
         self.attest_token = None
         self.dirty = threading.Event()
+        # Plan 0189: a SEPARATE flag from `dirty`, woken by a `pull_request`
+        # delivery and the reconciliation poll. Kept apart from `dirty` on
+        # purpose (Boundaries: "do not replace dependency recomputation with
+        # review work") — the two run on two different threads in
+        # `cmd_serve`, so a slow or waiting review can never delay the
+        # dependency recompute a push triggers.
+        self.review_dirty = threading.Event()
         self.lease_id = None
 
 
@@ -524,13 +833,57 @@ def _handle_webhook(handler, ctx):
     except (ValueError, UnicodeDecodeError):
         payload = {}
     event = handler.headers.get("X-Forgejo-Event", "")
-    ref = payload.get("ref", "")
     repo = ((payload.get("repository") or {}).get("full_name") or "?")
-    dispatch_repos = watch.repos()
-    if event != "push" or ref != "refs/heads/main" or repo not in dispatch_repos:
+    if event == "push":
+        ref = payload.get("ref", "")
+        dispatch_repos = watch.repos()
+        if ref != "refs/heads/main" or repo not in dispatch_repos:
+            _log_webhook(delivery, repo, 204)
+            return _send_json(handler, 204, {})
+        ctx.dirty.set()
+        _log_webhook(delivery, repo, 202)
+        return _send_json(handler, 202, {})
+    if event == "pull_request":
+        return _handle_pull_request_webhook(handler, ctx, delivery, repo, payload)
+    _log_webhook(delivery, repo, 204)
+    return _send_json(handler, 204, {})
+
+
+def _handle_pull_request_webhook(handler, ctx, delivery, repo, payload):
+    """Plan 0189 D1: a PR lifecycle delivery PERSISTS a plan-review job
+    before this returns success, and never dispatches one — the dispatch
+    itself (a model call, through `_run_plan_review_worker`) runs only on
+    `_review_loop`'s own thread (Boundaries: "keep model calls outside the
+    HTTP request"). `ctx.review_dirty` only wakes that thread; it never
+    runs anything itself.
+
+    A delivery for a draft, closed or merged PR is 204, the same "nothing
+    to do" answer as an out-of-allowlist action — `_enqueue_plan_review`
+    refuses to write a row for one (see its own docstring for why: a
+    `skipped` row at that exact head would block a later, now-eligible
+    delivery for good)."""
+    action = payload.get("action") or ""
+    raw_number = payload.get("number")
+    if raw_number is None:
+        raw_number = (payload.get("pull_request") or {}).get("number")
+    try:
+        number = int(raw_number)
+    except (TypeError, ValueError):
+        number = None
+    if (action not in _PR_LIFECYCLE_ACTIONS or number is None
+            or not planreview._enrolled(repo)):
         _log_webhook(delivery, repo, 204)
         return _send_json(handler, 204, {})
-    ctx.dirty.set()
+    outcome = _enqueue_plan_review(
+        ctx.db_path, repo, number, actor="fleet-depsd",
+        reason=f"webhook delivery: pull_request {action}")
+    if outcome == _ENQUEUE_UNAVAILABLE:
+        _log_webhook(delivery, repo, 503)
+        return _send_json(handler, 503, {"error": "could not persist the review job"})
+    if outcome == _ENQUEUE_INELIGIBLE:
+        _log_webhook(delivery, repo, 204)
+        return _send_json(handler, 204, {})
+    ctx.review_dirty.set()
     _log_webhook(delivery, repo, 202)
     return _send_json(handler, 202, {})
 
@@ -798,6 +1151,46 @@ def _print_once(result, dry_run):
         print(f"  WAKE {repo} {plan}")
 
 
+def _review_loop(ctx, stop, db_path, poll):
+    """Plan 0189 D2: the resident service's second worker loop — reconciles,
+    then drains a bounded worker pass, on its OWN thread, never the
+    recompute loop's (Boundaries: a waiting or slow reviewer must not
+    delay push processing). Woken by `ctx.review_dirty` (a `pull_request`
+    delivery already persisted its own job before setting it) and by the
+    same `poll` backstop cadence `cmd_serve`'s own loop uses for recompute,
+    for the same reason: this alone is enough to recover a missed delivery
+    eventually, with no webhook installed at all.
+
+    Each call is wrapped in `except BaseException`, not `except Exception`
+    — both `_reconcile_plan_reviews` and `_run_plan_review_worker` reach
+    into `bin/fleet-plan-review`/`bin/orchestrator`/`bin/mopsus`, and a
+    `sys.exit()` surfacing from anywhere in that call graph as an
+    unanticipated `SystemExit` is a `BaseException` no `except Exception`
+    stops. This is the PER-PASS backstop for that same hazard
+    `_run_plan_review_worker`'s own per-job catch already guards against —
+    either one alone would still let an exception raised OUTSIDE the
+    per-job loop (claiming the connection, resolving the forge a second
+    time, or inside `_reconcile_plan_reviews` itself) kill this thread
+    silently while `/healthz` keeps reporting healthy."""
+    last_pass = 0.0
+    while not stop["now"]:
+        now = time.time()
+        if ctx.review_dirty.is_set() or now - last_pass >= poll:
+            ctx.review_dirty.clear()
+            try:
+                _reconcile_plan_reviews(db_path)
+            except BaseException as e:                          # noqa: BLE001
+                warn(f"plan-review reconcile raised {e.__class__.__name__}: "
+                     f"{str(e)[:160]} — continuing")
+            try:
+                _run_plan_review_worker(db_path)
+            except BaseException as e:                          # noqa: BLE001
+                warn(f"plan-review worker raised {e.__class__.__name__}: "
+                     f"{str(e)[:160]} — continuing")
+            last_pass = time.time()
+        time.sleep(1)
+
+
 def cmd_serve(args):
     host, port = _depsd_bind()
     poll = _depsd_poll()
@@ -819,10 +1212,14 @@ def cmd_serve(args):
     ctx = _Ctx(db_path, host)
     ctx.lease_id = lease_id
     ctx.dirty.set()                      # start-up triggers a recompute
+    ctx.review_dirty.set()               # start-up triggers a bounded review pass
     server = ThreadingHTTPServer((host, port), make_handler_class(ctx))
     server_thread = threading.Thread(target=server.serve_forever, daemon=True)
     server_thread.start()
     stop = {"now": False}
+    review_thread = threading.Thread(
+        target=_review_loop, args=(ctx, stop, db_path, poll), daemon=True)
+    review_thread.start()
 
     def _stop(signum, _frame):
         stop["now"] = True

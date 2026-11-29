@@ -9,6 +9,18 @@
   under ~/dev/.fleet/wake/ for `fleet-watch` when a plan's last hold clears.
   See docs/depsd.md.
 
+  Plan 0189: the SAME webhook also answers a `pull_request` lifecycle
+  delivery, persisting a job in `bin/fleet-plan-review`'s existing queue, and
+  a second thread reconciles and drains that queue on its own schedule —
+  calling that file's own claim/dispatch entry points, so a dispatch (which
+  may call the forge and post a review under the fleet's existing reviewer
+  identity, same as a hand-run `fleet-plan-review worker`) can run for
+  several minutes without delaying this service's own recompute loop. No new
+  environment variable: it reuses FLEET_FORGEJO_URL/FLEET_BROKER_SOCKET
+  below, the same way `org.eunomia.fleet-watch`'s own dispatching does. See
+  docs/depsd.md's "Reconciling, and the bounded worker wake" and
+  docs/plan-review-dispatch.md's "Automatic triggers".
+
   RESIDENT, the same SPEC.md Principle 2 exception `fleet-watch` runs under:
   it holds a `service` lease on `<host>:fleet-depsd` (released on SIGTERM) and
   keeps every fact in fleet.db, so a kill at any instant loses nothing — the

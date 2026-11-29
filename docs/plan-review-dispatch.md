@@ -228,6 +228,42 @@ is an "unsupported stop": reported with the dispatcher's own actionable
 detail text, retried up to `MAX_DISPATCH_ATTEMPTS` (3) times by this worker,
 then `failed`.
 
+## Reading the queue by state group
+
+A human or a script asking "what is this queue doing right now" reads
+`fleet-plan-review status`'s `state` column against these four groups —
+the same shapes `docs/depsd.md`'s reconciliation section and
+`tests/test_plan_review_webhook.py` use:
+
+| group | states | meaning |
+|---|---|---|
+| **waiting** | `queued` | filed, not yet claimed by any worker pass |
+| **reviewing** | `claimed` | a worker holds it now (a dispatch, if one is running, can take several minutes — `DISPATCH_TIMEOUT`, 2400s) |
+| **blocked** | `held` | claimed at least once, found not ready yet (CI, the changed-file list, a busy retry slot, or a stop Mopsus's own retry policy owns) — re-read on the next sweep, with `reason` naming the exact check |
+| **stopped** | `done`, `superseded`, `skipped`, `failed` | terminal for this row: reviewed, replaced by a fresher head's row, not this queue's business, or out of attempts |
+
+## Automatic triggers (plan 0189)
+
+Beyond a hand run of `enqueue`/`worker`, two automatic paths now feed and
+drain this queue, both from `bin/fleet-depsd serve` (the resident service
+plan 0181 already runs) — see `docs/depsd.md` for the wire-level detail:
+
+- **A `pull_request` webhook delivery** persists a job for the pull
+  request's current head (reading it fresh from the forge, never trusted
+  from the delivery itself) through this file's own `_enqueue()` — the
+  SAME function a hand-run `enqueue` calls.
+- **A bounded worker pass**, on `fleet-depsd`'s own schedule, calls this
+  file's own `_claim_jobs()`/`_dispatch_one()` — the SAME functions
+  `fleet-plan-review worker` itself calls — plus a reconciliation sweep
+  that recovers a pull request a delivery was never received for.
+
+Neither adds a second writer, a second claim path, or a second dispatch
+call: `bin/fleet-depsd` imports this file and calls straight into its
+existing entry points, so the coordination analysis below (Mopsus's slot,
+the standing-review re-reads, the claim fencing) covers the automatic path
+exactly as it covers a hand run. What it does NOT newly cover is "Why no
+launchd unit"'s own answer, next.
+
 ## Why no launchd unit
 
 Plan 0188 D4 required proving coordination with mopsus's retry lock and
@@ -281,16 +317,47 @@ hand-run case applies, and that is the exact convention
 enforces in code ("a session about to dispatch by hand checks the queue
 first"). So running this worker by hand, when a human or a script decides
 to, is safe today. Running it unattended on a timer is not proven safe
-against any of the three races above, which is why no launchd plist ships
-with this plan.
+against any of the three races above, which is why **this file** ships no
+launchd plist of its own, and why `worker` itself still takes no `--limit`
+default large enough to assume unattended use.
 
-**For whoever wires a timer next:** either that convention needs to become
-a code contract (e.g. `dispatch-review.py` checking `reviews_at()` itself
-under a lock keyed by `(repo, pr, head)` rather than mopsus's single global
-slot, and a resumed orchestrator session doing the same before it ever
-reaches its own review loop), or the race needs to be shown not to matter in
-practice. Until then, `fleet-plan-review worker` is a command a person or a
-script runs when they mean to, not a thing that runs on its own.
+**Plan 0189 runs it unattended anyway, from `bin/fleet-depsd serve`** — not
+by closing the gap above, but by accepting it at the one scale the plan's
+own goal requires: a plan-filing PR's review must survive its filing
+session ending, which routinely happens while CI is still pending, i.e.
+before any orchestrator lease on that PR could still be live.
+
+**The orchestrator-lease race is NOT bounded by the filing session's own
+lifetime, and is not narrow.** `orchestrator.review_loop` (`bin/orchestrator`)
+calls `await_ci` and BLOCKS on it, holding its lease the entire wait — it
+is a synchronous wait inside the still-live session, not a poll the session
+returns between. `ci_wait_bound`'s own ceiling, `CI_WAIT_CEILING_SECS`, is
+six hours, and a plan filing can go through several review rounds, each
+with its own CI wait. So the orchestrator session is, if anything, MOST
+likely to still hold its lease at the exact moment CI turns green — that is
+precisely the condition `await_ci` is waiting to observe before the SAME
+session calls `dispatch_review()` itself, with no lock at all. That is also
+the exact moment `fleet-depsd`'s own reconciliation sweep or worker pass
+would notice the same CI-green transition and attempt to dispatch. The
+window this race is open for is not "until the session exits" — it is the
+orchestrator's entire `review_loop` for that PR, which can span hours. The
+hand-run race remains exactly as open as it always was — a session about to
+dispatch by hand must still check `fleet-plan-review status` first — and is
+now live continuously rather than only when someone runs `worker` by hand.
+`fleet-depsd`'s own claim is bounded (at most three jobs per pass,
+`docs/depsd.md`) specifically to keep any one pass's exposure small, not to
+close it, and that bound does nothing to narrow the orchestrator-lease
+window described above, which is a property of the orchestrator's own loop,
+not of how many jobs `fleet-depsd` claims.
+
+**For whoever actually closes the gap:** either the convention above needs
+to become a code contract (`dispatch-review.py` checking `reviews_at()`
+itself under a lock keyed by `(repo, pr, head)` rather than Mopsus's single
+global slot, and a resumed orchestrator session doing the same before it
+ever reaches its own review loop), or the race needs to be shown not to
+matter in practice. Until then, this is a documented, accepted residual
+risk, not a solved one — this paragraph is where a future change updates
+the record.
 
 ## Reading the queue
 

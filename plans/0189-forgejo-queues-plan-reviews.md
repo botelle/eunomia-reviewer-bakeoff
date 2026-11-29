@@ -29,5 +29,7 @@ Reject unsigned and unauthorized deliveries. Replay valid duplicate and out-of-o
 ## 5. Handoff
 Record deployed receiver, enrollment, installed pin and live trial evidence. Explain where to find queued jobs and how to identify a missed delivery.
 
+**Status note (round 3 review fix):** the webhook handler, the reconciliation sweep, the bounded worker wake, their unit tests, and both spec documents are built and reviewed in this PR. The Definition of done's live trial — opening a disposable plan PR against the real repository, ending the filing session, restarting the resident `fleet-depsd serve` worker, and observing both seat outcomes after CI — is an operational step against production (a real disposable PR, a real dispatched review, the live service on opshost) that an implementer session does not run; it is the same category of owner-only step `docs/depsd.md`'s own "Install order" already defers (advancing the pin, running `fleet-db-migrate`, installing the launchd plist, and the `pull_request` hook enrollment itself, which needs an admin-scoped token this session does not hold). `status` stays `ready` until that trial is actually run and its evidence recorded here, rather than claiming `done` for a step nobody has yet performed.
+
 ## 6. Resources
 Claim the listed paths. Read plans 0181 and 0188 and the existing webhook installation contract. The receiver and service lease overlap 0181.
