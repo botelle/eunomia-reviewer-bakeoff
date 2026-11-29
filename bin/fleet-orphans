@@ -1,0 +1,997 @@
+#!/usr/bin/env python3
+"""fleet-orphans — a branch carrying work with no pull request is named daily.
+
+  fleet-orphans [--all] [--age HOURS] [--dry-run]
+
+A plan or ADR that never gets a pull request opened for it sits unapprovable
+while later work can still cite it as authority — that is the 2026-09-07
+failure this tool exists to surface. It never deletes, closes, or comments; it
+reports, pages once, and stops (plan 0020).
+
+For every repository — by default every repository with a row in
+`config/repos.conf` (whatever its flags, read the way `fleet-repo list`
+reads it), or under `--all` every repository `/repos/search` returns for the
+token — every branch other than the default is classified:
+
+  orphan  not landed on the default branch, not covered by a pull request,
+          tip older than --age (default 24h). Paged once per (repo, sha).
+  stale   landed already (its content reached the default branch some other
+          way, most commonly: its own PR merged and the branch was never
+          deleted). Printed every run; never paged — nothing to approve.
+  quiet   not landed, not covered, tip younger than --age. Not reported.
+  (covered by an open PR, or a closed-unmerged PR with no push since the
+  close, is neither, and is not reported either.)
+
+"landed" is a content question, not a commit-count one: `compare.total_commits`
+counts commits absent from the default branch, not content, and a rebase or a
+squash-merge lands a branch's content while leaving that count nonzero. The
+test here is whether every path the branch touched (since its merge-base with
+the default branch) has that same content reachable in the default branch's
+history of that path — walked by hand, since there is no merge-base endpoint.
+
+Three answers, never two: a branch has landed, has not, or could not be
+classified, and the third is exit 2 with a line that names the read that
+failed. A file the default branch has never had is "not landed", not a failed
+read (the forge answers 404 for its history; see `_blob_reached_default`), and
+a touched path is held to its own rule (`_path_ok`), not to the branch-name
+one, so `.gitignore` is a path like any other.
+
+Each read is the cheapest one that answers its question (eunomia issue 1618).
+Until 2026-11 fifteen repositories, eunomia among them, were skipped whole
+every day: `/pulls?state=all` took 37-44 s a page there against this client's
+20 s limit, and one page of commit history took 11 s behind it, because both
+compute diff stats that nothing here reads. So pull requests are listed
+through the issues index and fetched singly only where one can cover a branch
+(`pulls_map`); history is asked for without stats, signature checks or file
+lists (`_commit_pages`); the default branch's history is read once per
+repository, not once per branch (`default_history`); and what a path held at
+a commit is asked once per repository, however many branches need it (`_Scan`).
+
+Config (env):
+  FLEET_FORGEJO_URL   default http://forge.example:3000
+  FLEET_TOKEN_CMD     command printing a Forgejo token (default
+                      ~/bin/fetch-forgejo-token.sh) — GET-only, see below.
+  FLEET_NTFY_URL      push endpoint for first-sight orphans and exit-2 alerts
+
+This tool issues GET only: every read goes through `fleetforge.Forge`, and
+none of the seven verbs it calls (`search_repos`, `get_repo`, `list_branches`,
+`list_pull_issues`, `get_pull`, `list_commits`, `get_contents`) is a write. It
+holds more scope than that (a write-capable implbot PAT, per
+docs/plan-dispatch.md), and the excess is deliberate rather than closed here:
+there is no read-only token variable on this fleet (`FLEET_ADMIN_TOKEN_CMD`
+was retired by infra #97) and its replacement, keyvault's forgejo-broker, can
+answer "is main protected" but not "list this repo's branches" — so it is not
+a substitute for what this tool actually needs to do.
+
+This tool's own pagination is stricter than `fleetforge.paged()`'s: it reads
+to a CONFIRMED empty page and never stops on a short one (see `_paginate`,
+`_commit_pages` and `_blob_reached_default` below), where `paged()` treats a
+page shorter than the requested limit as the end. That is plan 0020 §3's
+boundary — a truncated scan must never be read as "no orphans" — so this tool
+keeps its own loop over the `Forge` verbs rather than using `paged()` (plan
+0057 D3; see docs/forge.md).
+"""
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+BIN = Path(__file__).resolve().parent
+
+
+def _load(name, path):
+    ldr = importlib.machinery.SourceFileLoader(name, str(path))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, ldr))
+    ldr.exec_module(mod)
+    return mod
+
+
+lib = _load("fleetlib", BIN / "fleetlib.py")
+# `read_conf` is fleet-repo's, not fleetlib's — reused so "every repository
+# with a row" means exactly what `fleet-repo list` means, never a second
+# reader of the same file drifting from the first (plan 0013's own lesson).
+repo_mod = _load("fleet_repo", BIN / "fleet-repo")
+# Same loader as fleetlib/repo_mod above, for the same reason: this script
+# runs standalone (from cron/launchd or a bare invocation), never with bin/
+# on sys.path, so a plain `import fleetforge` would not resolve.
+fleetforge = _load("fleetforge", BIN / "fleetforge.py")
+# `record_page` is bin/orchestrator's, reused rather than restated so this
+# page lands in the same pages.jsonl every other pager writes (plan 0058).
+orch = _load("orchestrator", BIN / "orchestrator")
+
+UNIT = "fleet-orphans"
+
+FORGEJO_URL = os.environ.get("FLEET_FORGEJO_URL", "http://forge.example:3000")
+TOKEN_CMD = os.environ.get("FLEET_TOKEN_CMD",
+                           str(Path.home() / "bin" / "fetch-forgejo-token.sh"))
+CONF = BIN.parent / "config" / "repos.conf"
+PAGE_SIZE = 50
+
+EXIT_OK, EXIT_ORPHANS, EXIT_UNKNOWN = 0, 1, 2
+
+# The fixed enum §2 requires: never an HTTP body, never an exception message.
+REASONS = ("token", "search", "branches", "pulls", "compare", "default-branch",
+          "visibility", "conf")
+
+# Model of `_SID_RE` (fleetlib), not a reuse of it: `_SID_RE` has no `/`, and
+# every real branch on this fleet does (`feat/fleet-bundle`), so reusing it
+# would render the whole report as `<unprintable>`. Gates both rendering AND
+# URL interpolation of a branch name (§3): a value that fails this is never
+# substituted into a request path either. A touched path has `_PATH_RE` below.
+_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}\Z")
+
+# A touched path has its own rule (eunomia issue 1618). Until then `_REF_RE`
+# was applied to paths too, and a branch name cannot start with a dot while
+# `.gitignore`, `.forgejo/workflows/ci.yml` and `.guardrails/secret-guard.log`
+# all do — so a branch that touched one was "not determinable" every day.
+# Counted on 2026-11-18 over every remote branch of the 40 fleet repositories
+# with a clone on opshost: 125 of 6,558 paths fail the branch rule, 92 for a
+# leading dot, 30 for an `@` (`icon@2x.png`) and 3 for a `+`
+# (`APIClient+Leads.swift`). All 125 pass this one.
+#
+# It gates what `_REF_RE` gated for paths, rendering and URL interpolation
+# both, and it is still an allow-list: each `/`-separated component is one or
+# more of letters, digits and `._+@-`, none is `.` or `..`, and the whole is at
+# most `_PATH_MAX` characters. Those characters were each seen to reach the
+# forge intact (2026-11-18: the contents and the history of an `@` path in
+# ares, a `+` path in speakhush and two dot paths in eunomia all read 200).
+# A space or a comma would also make the `documents=` column ambiguous. A path
+# outside the rule is not sent, and its branch stays "not determinable".
+_PATH_RE = re.compile(r"^[A-Za-z0-9._+@-]+(?:/[A-Za-z0-9._+@-]+)*\Z")
+_PATH_MAX = 1024
+
+_DOC_PREFIXES = ("plans/", "docs/adr/", "adr/", "runbooks/")
+
+UNPRINTABLE = "<unprintable>"
+
+
+def _ref_ok(value):
+    if not isinstance(value, str) or not _REF_RE.match(value):
+        return False
+    return ".." not in value.split("/")
+
+
+def _path_ok(value):
+    if (not isinstance(value, str) or len(value) > _PATH_MAX
+            or not _PATH_RE.match(value)):
+        return False
+    return not any(seg in (".", "..") for seg in value.split("/"))
+
+
+def _repo_ok(full_name):
+    parts = full_name.split("/") if isinstance(full_name, str) else []
+    return len(parts) == 2 and all(lib._REPO_COMP_RE.match(p) for p in parts)
+
+
+def _is_document(path):
+    return any(path.startswith(p) for p in _DOC_PREFIXES)
+
+
+def _parse_ts(value):
+    """RFC3339 -> aware UTC datetime, or None.
+
+    Not `lib.parse_ts`: that helper's Z-only strptime is built for this
+    fleet's OWN timestamps, which `lib.ts()` always writes as Z. Forgejo
+    serialises API timestamps in the SERVER's offset instead (the swagger
+    examples show `2015-10-24T19:32:49-04:00`, and fleet-watch's `_ts_utc`
+    hit this first) -- fed through the Z-only parser every commit and PR
+    date came back None, which reads every tip as ageless and silently
+    downgrades every real orphan to `quiet` (r2 finding). Same approach as
+    fleet-watch's `_ts_utc`."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    v = value.strip()
+    if v.endswith("Z"):
+        v = v[:-1] + "+00:00"
+    try:
+        d = datetime.fromisoformat(v)
+    except ValueError:
+        return None
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=timezone.utc)
+    return d.astimezone(timezone.utc)
+
+
+# --- token ------------------------------------------------------------------
+
+
+def _token():
+    """(token, error) — the sanctioned helper only, never logged/echoed."""
+    try:
+        r = subprocess.run(["sh", "-c", TOKEN_CMD], capture_output=True,
+                           text=True, timeout=30)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        return None, f"token helper failed ({e.__class__.__name__})"
+    if r.returncode != 0 or not r.stdout.strip():
+        return None, "token helper produced no token"
+    lines = [l for l in r.stdout.splitlines() if l.strip()]
+    return (lines[-1].strip(), "") if lines else (None, "token helper produced no token")
+
+
+# --- transport ---------------------------------------------------------------
+
+
+def _forge(token):
+    """The one door to the forge (plan 0057, following plan 0051's shape for
+    `bin/fleet-watch`). `fleetforge.Forge`'s own default timeout (20s) is
+    what `_api`'s hardcoded `timeout=20` used to be, so no override is
+    needed here."""
+    return fleetforge.Forge(FORGEJO_URL, token)
+
+
+def _paginate(page_fn):
+    """[items] over every page to a confirmed-empty page, or None on a page
+    that fails to parse. Never stops on a short page alone — a short page is
+    also what a truncated response looks like, and treating it as the end is
+    the 2026-09-07 defect (an open PR read as no PR because one page was
+    taken for the set). The cost is one extra, confirming request per list."""
+    out = []
+    page = 1
+    while True:
+        status, body = page_fn(page)
+        if status != 200 or not isinstance(body, list):
+            return None
+        if not body:
+            return out
+        out.extend(body)
+        page += 1
+
+
+# --- repository discovery ----------------------------------------------------
+
+
+def repos_from_conf(conf_path):
+    """(names, troubles) from config/repos.conf, read the way `fleet-repo
+    list` reads it. A row `read_conf` rejects is `conf`, naming the position —
+    never a repository silently dropped from the scanned set."""
+    repos, errs, _kept = repo_mod.read_conf(conf_path)
+    troubles = [("conf", e) for e in errs]
+    return sorted(repos), troubles
+
+
+def repos_from_search(forge):
+    """[full_name, ...] from `search_repos`, paginated to the end, or None.
+
+    A `full_name` whose components don't both match fleetlib's
+    `_REPO_COMP_RE` is skipped and counted `search` — one hostile name must
+    not end the run (`validate_repo` would `sys.exit` on the first one).
+
+    Reads `body["data"]` — the shape Forgejo's `/repos/search` wraps its rows
+    in, and the one shape this function is written against (plan 0057
+    boundary: not normalised with the `github` backend's `items`, which no
+    caller here reads since this fleet runs Forgejo only)."""
+    def page(n):
+        return forge.search_repos(page=n, limit=PAGE_SIZE)
+    out = []
+    p = 1
+    while True:
+        status, body = page(p)
+        if status != 200 or not isinstance(body, dict) or not isinstance(body.get("data"), list):
+            return None
+        data = body["data"]
+        if not data:
+            return out
+        out.extend(data)
+        p += 1
+
+
+def _search_names(forge, troubles):
+    raw = repos_from_search(forge)
+    if raw is None:
+        troubles.append(("search", "GET /repos/search unreadable or truncated"))
+        return []
+    names = []
+    for entry in raw:
+        full = entry.get("full_name") if isinstance(entry, dict) else None
+        if not _repo_ok(full):
+            troubles.append(("search", f"unusable repository name {full!r} skipped"))
+            continue
+        names.append(full)
+    return sorted(set(names))
+
+
+# --- per-repo reads -----------------------------------------------------------
+
+
+def default_branch(repo, forge):
+    status, body = forge.get_repo(repo)
+    if status != 200 or not isinstance(body, dict):
+        return None, f"{repo}: GET /repos/{repo} -> HTTP {status}"
+    db = body.get("default_branch")
+    if not _ref_ok(db):
+        return None, f"{repo}: default_branch missing or unusable"
+    return db, None
+
+
+def branches(repo, forge):
+    def page(n):
+        return forge.list_branches(repo, page=n, limit=PAGE_SIZE)
+    return _paginate(page)
+
+
+def _unreadable(what, status):
+    """`<what> unreadable (HTTP 500)` — how a failed read is named in a
+    trouble line. Only the status this client was given is rendered, never a
+    body and never an exception's text (plan 0020 §2). `fleetforge` answers 0
+    for a timeout or a refused connection, which is "no answer" here; a 200
+    reaches this only when its body was not the shape that was asked for."""
+    if status == 200:
+        return f"{what} unreadable (HTTP 200, not the body asked for)"
+    if isinstance(status, bool) or not isinstance(status, int) or status <= 0:
+        return f"{what} unreadable (no answer)"
+    return f"{what} unreadable (HTTP {status})"
+
+
+def pulls_map(repo, forge):
+    """({(head_repo_full_name, head_ref): [pr, ...]}, None) for every pull
+    request that can cover a branch, or (None, why) when a read behind it
+    failed. A failure is never an empty map: a pull request that could not be
+    read might be the open one that covers a branch.
+
+    Two reads where there was one (eunomia issue 1618). `/pulls?state=all`
+    computes every pull request's diff stats, and one page of it took 37 s
+    and 44 s (measured twice, 2026-11-18) for evalrig, which has 57 pull
+    requests, against this client's 20 s limit: fifteen repositories timed out on page 1 and were
+    never scanned. The issues index lists the same pull requests in a
+    fraction of a second a page (plan 0218), but its items have no `head`.
+    So the index is read to the end, and the head is read from the pull
+    request itself, only where it can matter: `is_covered` reads an open pull
+    request and a closed-unmerged one and never a merged one, so a pull
+    request the index reports closed and merged is not fetched. Anything
+    else is, including one whose state the index does not make clear.
+    Measured the same day over all 54 repositories: 3,132 pull requests, 393
+    of them fetched, 57 s of index and 465 s of fetches, none failed; the
+    index and the pull request agreed on state and `closed_at` for all 393.
+
+    The index is newest first, so a pull request opened during the walk moves
+    every older one a place later and one can appear on two pages; it is read
+    once. None is skipped by that, and pull requests are never deleted here.
+
+    Keyed on the head repo's `full_name`, never on `head.sha` — Forgejo
+    reports that from the live branch ref, so it equals the tip by
+    construction and proves nothing about coverage. A PR whose `head.repo` is
+    null (fork deleted) is an unknown repository and masks nothing, so it is
+    dropped rather than guessed into this repo's own keyspace."""
+    def page(n):
+        return forge.list_pull_issues(repo, state="all", page=n, limit=PAGE_SIZE)
+    items = _paginate(page)
+    if items is None:
+        return None, "pull list unreadable or truncated"
+    m = {}
+    seen = set()
+    for item in items:
+        pull = item.get("pull_request") if isinstance(item, dict) else None
+        if not isinstance(pull, dict):
+            continue                # not a pull request: nothing it can cover
+        number = item.get("number")
+        if isinstance(number, bool) or not isinstance(number, int):
+            return None, "pull list unreadable (a pull request with no number)"
+        if number in seen:
+            continue
+        seen.add(number)
+        state = item.get("state")
+        if (isinstance(state, str) and state.lower() == "closed"
+                and pull.get("merged") is True):
+            continue                # merged: covers nothing, so not fetched
+        status, pr = forge.get_pull(repo, number)
+        if status != 200 or not isinstance(pr, dict):
+            return None, _unreadable(f"pull request {number}", status)
+        head = pr.get("head")
+        head = head if isinstance(head, dict) else {}
+        head_repo = head.get("repo")
+        if not isinstance(head_repo, dict):
+            continue
+        full = head_repo.get("full_name")
+        ref = head.get("ref")
+        if not full or not ref:
+            continue
+        m.setdefault((full, ref), []).append(pr)
+    return m, None
+
+
+def _sha_of(commit):
+    sha = commit.get("sha") if isinstance(commit, dict) else None
+    return sha if isinstance(sha, str) and sha else None
+
+
+def _commit_pages(repo, forge, sha):
+    """Yields each page (a list) of the commits reachable from `sha`, newest
+    first, to a confirmed-empty page; yields None once (and stops) on a page
+    that fails to parse.
+
+    Asked for without diff stats, signature checks or file lists (eunomia
+    issue 1618): a walk reads a commit's sha, parents and date and nothing
+    else, and the three together are what made one 50-commit page of
+    eunomia's `main` take 11.5 s where 0.8 s does (measured 2026-11-18, and
+    14-23 s on each of the fifteen repositories with other reads running —
+    past this client's 20 s limit). The file list a branch's own commits need
+    is read separately, for those commits only (`touched_paths`)."""
+    page = 1
+    while True:
+        status, body = forge.list_commits(repo, sha=sha, page=page, limit=PAGE_SIZE,
+                                          stat=False, verification=False, files=False)
+        if status != 200 or not isinstance(body, list):
+            yield None
+            return
+        if not body:
+            return
+        yield body
+        page += 1
+
+
+def contents_sha(repo, path, ref, forge):
+    """("present", blob_sha) | ("absent", None) | ("error", status)."""
+    status, body = forge.get_contents(repo, path, ref=ref)
+    if status == 404:
+        return "absent", None
+    if status == 200 and isinstance(body, dict) and isinstance(body.get("sha"), str):
+        return "present", body["sha"]
+    return "error", status
+
+
+class _Scan:
+    """One repository's scan: the names every read needs, and the answers
+    worth keeping from one branch to the next.
+
+    Every branch of a repository asks the same things of its default branch —
+    which commits are on it, which of them changed `bin/fleet-watch`, what
+    that file held at each — and until eunomia issue 1618 each branch asked
+    afresh. Here each is asked once per scan. Only an answer is kept: a read
+    that failed is asked again by the next branch that needs it, so one
+    timeout costs one branch its classification, not every later one."""
+
+    def __init__(self, repo, forge, default, on_default):
+        self.repo = repo
+        self.forge = forge
+        self.default = default
+        self.on_default = on_default    # {sha: (position, date)}, see default_history
+        self._blobs = {}                # (path, ref) -> ("present", sha) | ("absent", None)
+        self._history = {}              # (path, page) -> [(sha, date), ...]
+
+    def blob(self, path, ref):
+        """`contents_sha`, asked once per (path, ref)."""
+        key = (path, ref)
+        if key in self._blobs:
+            return self._blobs[key]
+        answer = contents_sha(self.repo, path, ref, self.forge)
+        if answer[0] != "error":
+            self._blobs[key] = answer
+        return answer
+
+    def _default_answers(self):
+        """Does the default branch itself read back right now? One commit of
+        it, asked the way a walk asks. Never kept: it is about this moment."""
+        status, body = self.forge.list_commits(
+            self.repo, sha=self.default, page=1, limit=1,
+            stat=False, verification=False, files=False)
+        return status == 200 and isinstance(body, list) and bool(body)
+
+    def path_history(self, path, page):
+        """([(sha, date), ...], None) for one page of the default branch's
+        commits that touch `path`, newest first — an empty list is the end —
+        or (None, why) when the page could not be read.
+
+        A 404 for the FIRST page is an answer, not a failed read: it is what
+        the forge says when no commit on the default branch has ever touched
+        the path (its `FileCommitsCount` is 0), which is every file a branch
+        adds. Until eunomia issue 1618 it was taken for an unreadable page,
+        and 20 of the 23 branches reported `path history walk failed` on
+        2026-11-17 were exactly that: new work that never landed, the thing
+        this tool exists to name, reported as a read failure.
+
+        A repository the token can no longer read answers 404 too, so the
+        404 is believed only once the same branch has read back WITHOUT the
+        path. Measured on 2026-11-18: for a path `main` never had, 404 with
+        the path and 200 without; for a repository that does not exist, 404
+        both ways; for a branch that does not exist, 500 with the path."""
+        key = (path, page)
+        if key in self._history:
+            return self._history[key], None
+        status, body = self.forge.list_commits(
+            self.repo, sha=self.default, path=path, page=page, limit=PAGE_SIZE,
+            stat=False, verification=False, files=False)
+        if status == 404 and page == 1:
+            if not self._default_answers():
+                return None, (f"{self.default} did not read back after a 404 "
+                              "for a touched path's history")
+            commits = []
+        elif status != 200 or not isinstance(body, list):
+            return None, _unreadable("a touched path's history", status)
+        else:
+            commits = []
+            for c in body:
+                sha = _sha_of(c)
+                if sha is None:
+                    return None, _unreadable("a touched path's history", 200)
+                commits.append((sha, _parse_ts(c.get("created"))))
+        self._history[key] = commits
+        return commits, None
+
+
+# --- the landed test ----------------------------------------------------------
+
+
+def default_history(repo, forge, default):
+    """{sha: (position, date)} for every commit on the default branch,
+    position 0 being its tip, or None when a page of it could not be read.
+
+    Read once per repository and to the end. It is what the merge-base walk
+    needs to know of the default branch — whether a commit is on it, and how
+    near its tip — and it used to be re-read for every branch, a page at a
+    time, until a shared commit turned up."""
+    out = {}
+    for page in _commit_pages(repo, forge, default):
+        if page is None:
+            return None
+        for c in page:
+            sha = _sha_of(c)
+            if sha is None:
+                return None
+            out.setdefault(sha, (len(out), _parse_ts(c.get("created"))))
+    return out
+
+
+def own_commits(scan, tip):
+    """("ok", own, base_sha) | ("unrelated", None, None) | ("error", None, None).
+
+    `own` is {sha: commit} for every commit reachable from `tip` that is not
+    on the default branch — the branch's own work, what `git rev-list
+    <default>..<tip>` lists — the tip first. `base_sha` is the merge-base as
+    plan 0020 has it: of the default branch's commits that the branch
+    contains, the one nearest the default branch's tip.
+
+    Walked, not asked for: there is no merge-base endpoint to trust. The walk
+    goes from the tip through each commit's own `parents` and stops a path of
+    it at the first commit that is on the default branch. It never goes by
+    position in a listing, which is date-ordered rather than topological: a
+    branch that merges the default branch back into itself pulls the default
+    branch's own commits into its ancestry, and a later default-branch commit
+    can then sort ahead of the branch's own earlier ones (r2 finding).
+
+    A commit the walk needs is read as the first of one page of the history
+    reachable from it, so a branch whose own commits lie beneath hundreds of
+    merged-in ones costs a page per own stretch, not a page per fifty commits
+    of everything above them. The usual branch — a few commits on top of the
+    default branch — costs one page, and a branch whose tip is already on the
+    default branch costs none: the walk ends at its first step. Before eunomia issue
+    1618 every branch's whole history was read, file lists and diff stats
+    included: 43 pages a branch on eunomia.
+
+    Stopping at EVERY default-branch commit, where the walk used to stop only
+    at the merge-base, also keeps the default branch's own older commits out
+    of the touched-path set for a branch that merged it in more than once.
+    Their paths always tested as landed; they only cost reads."""
+    listed = {}                 # sha -> commit, from the pages read so far
+    own = {}
+    bases = set()
+    want = [tip]
+    while want:
+        sha = want.pop()
+        if sha in own:
+            continue
+        if sha in scan.on_default:
+            bases.add(sha)
+            continue
+        if sha not in listed:
+            status, body = scan.forge.list_commits(
+                scan.repo, sha=sha, page=1, limit=PAGE_SIZE,
+                stat=False, verification=False, files=False)
+            if status != 200 or not isinstance(body, list) or not body:
+                return "error", None, None
+            if _sha_of(body[0]) != sha:
+                # a history always starts with the commit it was asked from
+                return "error", None, None
+            for c in body:
+                csha = _sha_of(c)
+                if csha is None:
+                    return "error", None, None
+                listed.setdefault(csha, c)
+        commit = listed[sha]
+        parents = commit.get("parents")
+        if not isinstance(parents, list):
+            # every commit has the list, empty for a root: without it the
+            # walk would end here and call the rest of the branch landed
+            return "error", None, None
+        own[sha] = commit
+        for parent in parents:
+            psha = _sha_of(parent)
+            if psha is None:
+                return "error", None, None
+            want.append(psha)
+    if not bases:
+        return "unrelated", None, None
+    return "ok", own, min(bases, key=lambda s: scan.on_default[s][0])
+
+
+def touched_paths(scan, own):
+    """Every path the branch's own commits added, modified, removed or
+    renamed, or None when a commit's file list could not be read. A rename
+    contributes both names — the delete of the old path and the add of the
+    new, each tested as itself by the caller.
+
+    One read per own commit, with the file list switched on for that commit
+    alone. A `files` that is not a list was not answered — the forge sends
+    `[]` for a commit that changed nothing and `null` for a list it left out
+    (measured 2026-11-18) — and is never read as "touched nothing", which
+    would call the branch `stale` on the strength of a missing field."""
+    paths = set()
+    for sha in own:
+        status, body = scan.forge.list_commits(
+            scan.repo, sha=sha, page=1, limit=1,
+            stat=False, verification=False, files=True)
+        commit = body[0] if status == 200 and isinstance(body, list) and body else None
+        files = commit.get("files") if _sha_of(commit) == sha else None
+        if not isinstance(files, list):
+            return None
+        for f in files:
+            if not isinstance(f, dict):
+                return None
+            for key in ("filename", "previous_filename"):
+                v = f.get(key)
+                if v:
+                    paths.add(v)
+    return paths
+
+
+def _blob_reached_default(scan, path, target_blob, base_date):
+    """(True|False|None, why): does `target_blob` appear anywhere in the
+    default branch's history of `path`, no further back than the merge-base?
+    None when a read failed, with the read named in `why`.
+
+    Pages to a confirmed-empty page like every other list here. A path the
+    default branch has no history of at all ends on the first page (see
+    `_Scan.path_history`) and is False: its content never reached it."""
+    page = 1
+    while True:
+        commits, why = scan.path_history(path, page)
+        if commits is None:
+            return None, why
+        if not commits:
+            return False, None
+        for sha, cdate in commits:
+            state, blob = scan.blob(path, sha)
+            if state == "error":
+                return None, _unreadable("a touched path's contents", blob)
+            if state == "present" and blob == target_blob:
+                return True, None
+            if cdate is not None and base_date is not None and cdate <= base_date:
+                return False, None
+        page += 1
+
+
+def landed(scan, branch_tip, base_date, paths):
+    """(True|False|None, documents, why). None means a read failed somewhere
+    in here, or a touched path is one this tool does not send — not
+    determinable, never "nothing landed" — and `why` says which."""
+    documents = []
+    for path in sorted(paths, key=str):
+        if not _path_ok(path):
+            return None, documents, "a touched path is outside the path rule (not sent)"
+        if _is_document(path):
+            documents.append(path)
+        state, blob = scan.blob(path, branch_tip)
+        if state == "error":
+            return None, documents, _unreadable("a touched path's contents", blob)
+        if state == "absent":
+            # deleted (or the old half of a rename): landed iff also absent
+            # from the default branch's CURRENT tip — a blob search finds
+            # nothing to find for a path with no content.
+            dstate, dblob = scan.blob(path, scan.default)
+            if dstate == "error":
+                return None, documents, _unreadable("a touched path's contents", dblob)
+            if dstate != "absent":
+                return False, documents, None
+        else:
+            reached, why = _blob_reached_default(scan, path, blob, base_date)
+            if reached is None:
+                return None, documents, why
+            if not reached:
+                return False, documents, None
+    return True, documents, None
+
+
+# --- coverage ------------------------------------------------------------------
+
+
+def _after(created, closed_at):
+    dt = _parse_ts(created)
+    return dt is None or dt > closed_at        # unparseable -> assume after (fail loud)
+
+
+def is_covered(prs, own):
+    """An open PR covers outright. A merged PR covers nothing by itself — the
+    landed test decides that. A closed-unmerged PR covers unless some commit
+    of the branch's own is dated after its `closed_at` — a push after the
+    close is classified like any other tip, not shielded by the old decision.
+
+    `own` is the branch's own commits (`own_commits`), not everything
+    reachable from its tip. Nothing on the default branch is a push to this
+    branch, and a merge or a rebase that brought newer default-branch commits
+    in is itself an own commit dated after them."""
+    for pr in (prs or []):
+        state = (pr.get("state") or "").lower()
+        if state == "open":
+            return True
+        if state == "closed" and not pr.get("merged"):
+            closed_at = _parse_ts(pr.get("closed_at"))
+            if closed_at is None:
+                continue
+            if not any(_after(c.get("created"), closed_at) for c in own):
+                return True
+    return False
+
+
+# --- one repository ------------------------------------------------------------
+
+
+def process_repo(repo, forge, age_hours, now):
+    """(lines, orphan_findings, troubles) for one repository.
+
+    `troubles` is [(reason, detail)]; `orphan_findings` is
+    [(branch_or_UNPRINTABLE, sha)] — the paging unit.
+
+    A branch is classified at the tip the branch list gave for it: the walk
+    starts from that commit, not from the branch's name, so a push that lands
+    while the scan runs cannot give one branch a line built from two tips."""
+    db, err = default_branch(repo, forge)
+    if db is None:
+        return [], [], [("default-branch", err)]
+
+    brs = branches(repo, forge)
+    if brs is None:
+        return [], [], [("branches", f"{repo}: branch list unreadable or truncated")]
+
+    pmap, why = pulls_map(repo, forge)
+    if pmap is None:
+        return [], [], [("pulls", f"{repo}: {why}")]
+
+    lines, findings, troubles = [], [], []
+    scan = None
+    history_unreadable = False
+    for br in brs:
+        name = br.get("name") if isinstance(br, dict) else None
+        tip = ((br.get("commit") or {}) if isinstance(br, dict) else {}).get("id") or ""
+        if name == db:
+            continue
+        if not _ref_ok(name):
+            troubles.append(("branches", f"{repo}: unprintable branch name skipped"))
+            lines.append(f"{repo} {UNPRINTABLE} {tip or UNPRINTABLE}")
+            findings.append((UNPRINTABLE, tip))
+            continue
+        if not _ref_ok(tip):
+            troubles.append(("branches", f"{repo}/{name}: no usable tip in the branch list"))
+            continue
+
+        # The default branch's history, on the first branch that needs it and
+        # once: a repository with no other branch never asks for it.
+        if scan is None and not history_unreadable:
+            on_default = default_history(repo, forge, db)
+            if on_default is None:
+                history_unreadable = True
+                troubles.append(("compare", f"{repo}: history of {db} unreadable"))
+            else:
+                scan = _Scan(repo, forge, db, on_default)
+        if scan is None:
+            continue
+
+        # A tip that is itself on the default branch has no own commits: the
+        # walk ends where it starts, without a read, and nothing is left to
+        # test (the tip-reachable shortcut).
+        status, own, base_sha = own_commits(scan, tip)
+        if status == "error":
+            troubles.append(("compare", f"{repo}/{name}: commit walk failed"))
+            continue
+        if status == "unrelated":
+            troubles.append(("compare", f"{repo}/{name}: no shared history with {db}"))
+            continue
+        paths = touched_paths(scan, own)
+        if paths is None:
+            troubles.append(("compare", f"{repo}/{name}: a commit's file list unreadable"))
+            continue
+        base_date = scan.on_default[base_sha][1]
+        is_landed, documents, why = landed(scan, tip, base_date, paths)
+        if is_landed is None:
+            troubles.append(("compare", f"{repo}/{name}: {why}"))
+            continue
+
+        if is_landed:
+            cls = "stale"
+        else:
+            tip_date = _parse_ts(own[tip].get("created"))
+            age_h = ((now - tip_date).total_seconds() / 3600) if tip_date else None
+            if is_covered(pmap.get((repo, name)), own.values()):
+                cls = None
+            elif age_h is None or age_h < age_hours:
+                cls = "quiet"
+            else:
+                cls = "orphan"
+
+        if cls in ("stale", "orphan"):
+            doc_part = f" documents={','.join(documents)}" if documents else ""
+            lines.append(f"{repo} {name} {cls} {tip}{doc_part}")
+        if cls == "orphan":
+            findings.append((name, tip))
+    return lines, findings, troubles
+
+
+# --- state file ----------------------------------------------------------------
+
+
+def _state_path():
+    return lib.fleet_dir() / "orphans.state.json"
+
+
+def _empty_state():
+    return {"findings": [], "visible": [], "exit2": []}
+
+
+def _load_state():
+    try:
+        data = json.loads(_state_path().read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return _empty_state()
+    if not isinstance(data, dict):
+        return _empty_state()
+    out = _empty_state()
+    for key in out:
+        if isinstance(data.get(key), list):
+            out[key] = data[key]
+    return out
+
+
+def _save_state(state):
+    p = _state_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    lock = p.with_suffix(p.suffix + ".lock")
+    with lib.held_lock(lock):
+        tmp = p.with_suffix(p.suffix + f".tmp.{os.getpid()}")
+        tmp.write_text(json.dumps(state, indent=1, sort_keys=True) + "\n")
+        os.replace(tmp, p)
+
+
+def _record_page(title, body, delivered, detail=""):
+    """orch.record_page, with its own guard on top of record_page's own (plan
+    0058 Boundaries): "a failed record must not fail the page"."""
+    try:
+        orch.record_page(title, body, delivered, detail, extra={"unit": UNIT})
+    except Exception:
+        pass
+
+
+def _notify(title, body):
+    """True when the page was delivered (or stderr is the configured channel).
+
+    Records the attempt either way via bin/orchestrator's `record_page` (plan
+    0058), the same as every other pager in this fleet -- the stderr-only
+    fallback below still returns True (an unconfigured watcher must keep
+    consuming its one-shot the way it always has) but the RECORD reflects the
+    truth, matching bin/orchestrator's own reading of a blank channel."""
+    url = os.environ.get("FLEET_NTFY_URL", "")
+    if not url:
+        print(f"fleet-orphans: NOTIFY {title} — {body}", file=sys.stderr)
+        _record_page(title, body, False, "no channel configured")
+        return True
+    try:
+        req = urllib.request.Request(url, data=f"{title}: {body}".encode(), method="POST")
+        urllib.request.urlopen(req, timeout=5).read()
+        _record_page(title, body, True)
+        return True
+    except Exception as e:
+        print(f"fleet-orphans: NOTIFY(failed) {title} — {body}", file=sys.stderr)
+        # exception CLASS NAME only (plan 0058) -- never str(e), which can
+        # echo a host or a token-bearing query string into this durable file.
+        _record_page(title, body, False, e.__class__.__name__)
+        return False
+
+
+def _page_finding(state, repo, branch, sha):
+    if any(f.get("repo") == repo and f.get("sha") == sha for f in state["findings"]):
+        return
+    if _notify("fleet-orphans: orphan", f"{repo} {branch} {sha}"):
+        state["findings"].append({"repo": repo, "branch": branch, "sha": sha,
+                                  "first_seen": lib.ts(lib.now_utc())})
+
+
+def _page_reason(state, reason, detail, today):
+    if any(e.get("reason") == reason and e.get("day") == today for e in state["exit2"]):
+        return
+    if _notify(f"fleet-orphans: {reason}", detail):
+        state["exit2"].append({"reason": reason, "day": today})
+
+
+# --- main ------------------------------------------------------------------
+
+
+def run(args):
+    now = lib.now_utc()
+    troubles = []          # [(reason, detail)]
+
+    token, terr = _token()
+    if token is None:
+        troubles.append(("token", terr))
+        names = []
+        forge = None
+    else:
+        forge = _forge(token)
+        if args.all:
+            names = _search_names(forge, troubles)
+        else:
+            names, conf_troubles = repos_from_conf(args.conf)
+            troubles += conf_troubles
+
+    print(f"fleet-orphans: scanning {len(names)} repositor"
+         f"{'y' if len(names) == 1 else 'ies'}"
+         + (f": {', '.join(names)}" if names else ""))
+
+    # Read-only even under --dry-run: a dry run must see the REAL previous
+    # visible set (so it reports what a real run would), it just must never
+    # write any of the three collections back (state == byte-identical after).
+    state = _load_state()
+
+    if args.all and token is not None:
+        search_failed = any(r == "search" and "unreadable or truncated" in d
+                            for r, d in troubles)
+        if not search_failed:
+            previous = set(state.get("visible", []))
+            current = set(names)
+            for gone in sorted(previous - current):
+                troubles.append(("visibility",
+                                f"{gone}: was visible in a previous run, now absent"))
+            if not args.dry_run:
+                state["visible"] = sorted(current)
+
+    all_lines = []
+    any_orphan = False
+    for repo in names:
+        lines, findings, repo_troubles = process_repo(repo, forge, args.age, now)
+        all_lines += lines
+        troubles += repo_troubles
+        if findings:
+            any_orphan = True
+        if not args.dry_run:
+            for branch, sha in findings:
+                _page_finding(state, repo, branch, sha)
+
+    for line in all_lines:
+        print(line)
+
+    today = now.strftime("%Y-%m-%d")
+    for reason, detail in troubles:
+        print(f"fleet-orphans: EXIT2 {reason}: {detail}", file=sys.stderr)
+        if not args.dry_run:
+            _page_reason(state, reason, detail, today)
+
+    if not args.dry_run:
+        _save_state(state)
+
+    if troubles:
+        return EXIT_UNKNOWN
+    if any_orphan:
+        return EXIT_ORPHANS
+    return EXIT_OK
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="fleet-orphans", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--all", action="store_true",
+                    help="scan every repository /repos/search returns, not just "
+                         "config/repos.conf's rows")
+    ap.add_argument("--age", type=float, default=24.0,
+                    help="hours a tip must be idle before it is reported (default 24)")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="report only — send nothing, write no state")
+    ap.add_argument("--conf", help="config path (test seam)")
+    args = ap.parse_args(argv)
+    return run(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
